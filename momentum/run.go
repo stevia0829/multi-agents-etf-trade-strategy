@@ -28,7 +28,7 @@ func Run() {
 		skipReport   = flag.Bool("skip-report", false, "仅打印结果，不落地报告")
 		currentHold  = flag.String("current-hold", "", "可选：当前持仓 ETF 代码（支持多个，逗号分隔，如 159915,512660），用于在报告中给出持仓对照与 FinalAgent 持仓评审；留空则跳过该章节，系统不做任何本地持久化")
 		holdFile     = flag.String("hold-file", "holding.json", "持仓文件路径（由 claw/微信桥维护）。intraday 模式下优先于 --current-hold 读取；格式 {\"holds\":[\"159915\",...]} 或裸数组 [\"...\"]；文件不存在则回退到 --current-hold")
-		mode         = flag.String("mode", "advice", "运行模式：advice（默认） / close-preview（尾盘实时决策） / backtest / intraday / style-preview（尾盘量化风格信号）")
+		mode         = flag.String("mode", "advice", "运行模式：advice（默认） / close-preview（尾盘实时决策） / backtest / intraday / style-preview（实时量化风格信号）")
 		styleRule    = flag.String("style-rule", "weak", "style-preview 风格规则：weak / weak-ma20 / single / multi")
 		regimePolicy = flag.String("regime-policy", agent.DefaultRegimePolicy, "advice风控：asset_defensive（默认，弱市黄金/国债20%旁路） / legacy（原保护） / sector_momentum（弱市板块限仓实验） / asset_v2、asset_recovery（实验）")
 		btStart      = flag.String("bt-start", "", "backtest 起始日 (YYYY-MM-DD)")
@@ -56,10 +56,6 @@ func Run() {
 			fmt.Println("style-preview 使用当天行情和默认防御风控")
 			os.Exit(2)
 		}
-		if err := validateClosePreviewTime(now); err != nil {
-			fmt.Println(err)
-			os.Exit(2)
-		}
 		holds := parseCurrentHolds(*currentHold)
 		if len(holds) > 1 {
 			fmt.Println("风格策略为单标的组合，请传入一个持仓代码")
@@ -69,7 +65,7 @@ func Run() {
 		if len(holds) == 1 {
 			held = holds[0]
 		}
-		ctx, cancel := pipelineContext(now, true)
+		ctx, cancel := pipelineContext(now, *mode)
 		defer cancel()
 		signal, missing, err := runStylePreview(ctx, *styleRule, held, now)
 		if len(missing) > 0 {
@@ -180,7 +176,7 @@ func Run() {
 	}
 	fmt.Println("时间:", now.Format("2006-01-02 15:04:05"))
 
-	ctx, cancel := pipelineContext(now, closePreview)
+	ctx, cancel := pipelineContext(now, *mode)
 	defer cancel()
 
 	var pipe *orchestrator.Pipeline
@@ -317,9 +313,9 @@ func validateClosePreviewTime(now time.Time) error {
 	return nil
 }
 
-func pipelineContext(now time.Time, closePreview bool) (context.Context, context.CancelFunc) {
+func pipelineContext(now time.Time, mode string) (context.Context, context.CancelFunc) {
 	deadline := now.Add(5 * time.Minute)
-	if closePreview {
+	if mode == "close-preview" {
 		marketDeadline := time.Date(now.Year(), now.Month(), now.Day(), 14, 56, 30, 0, now.Location())
 		if marketDeadline.Before(deadline) {
 			deadline = marketDeadline

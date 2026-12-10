@@ -18,7 +18,7 @@ go build -trimpath -o bin/etf-strategy .
 ./bin/etf-strategy --help
 ```
 
-交易日上海时间 14:55 运行下面的命令。若已有一只 ETF 持仓，追加 `--current-hold 六位代码`。已有定时任务时，将其命令指向构建好的二进制，并确认调度器自身使用上海时区。
+自行选择运行时刻。若按尾盘策略执行，可在交易日北京时间 14:55 运行下面的命令。预览使用运行当时的报价；休市后报价过期时，程序会提示信号不可用。若已有一只 ETF 持仓，追加 `--current-hold 六位代码`。已有定时任务时，将其命令指向构建好的二进制，并确认调度器自身使用上海时区。
 
 ```sh
 TZ=Asia/Shanghai ./bin/etf-strategy --mode style-preview --style-rule weak-ma20 --report-dir report

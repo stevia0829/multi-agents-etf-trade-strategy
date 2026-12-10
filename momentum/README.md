@@ -575,6 +575,6 @@ go run ./cmd/rotation-backtest --start=2024-01-01 --end=2026-07-15 --min-history
 
 ### 尾盘量化风格切换
 
-`TZ=Asia/Shanghai go run . --mode style-preview --style-rule weak-ma20` 在交易日 14:55 输出独立的量化参考。若已有持仓，追加 `--current-hold 实际ETF代码`（单只）。风格判断使用沪深300 ETF 最近完整收盘，若低于 MA20 或市场为 bear / risk_off，选 10/21/40 日综合动量；其余选 21 日动量。两种风格都要求新目标连续两日获选且当日信号价高于昨收。输出包含判断依据和目标仓位，可在 `--report-dir` 查看 JSON。行情缺失的标的会列出。该独立入口只生成信号。
+`TZ=Asia/Shanghai go run . --mode style-preview --style-rule weak-ma20` 可按需启动，使用当时的有效实时报价。尾盘策略可自行安排在交易日 14:55 运行。若已有持仓，追加 `--current-hold 实际ETF代码`（单只）。风格判断使用沪深300 ETF 最近完整收盘，若低于 MA20 或市场为 bear / risk_off，选 10/21/40 日综合动量；其余选 21 日动量。两种风格都要求新目标连续两日获选且当日信号价高于昨收。输出包含判断依据和目标仓位，可在 `--report-dir` 查看 JSON。行情缺失的标的会列出。该独立入口只生成信号。
 
 可选规则 `single`、`multi` 分别固定方案 1、2，`weak` 仅按 bear / risk_off 切换。[回测口径、历史结果和复现命令](../report/weak-style-20261210/README.md)
