@@ -22,15 +22,20 @@ import (
 
 func main() {
 	var (
-		startRaw  = flag.String("start", "2024-01-01", "回测开始日期 YYYY-MM-DD")
-		endRaw    = flag.String("end", time.Now().Format("2006-01-02"), "回测结束日期 YYYY-MM-DD")
-		minBars   = flag.Int("min-history", 0, "候选ETF最少历史日K；0=对齐实时advice，建议另跑60做可信性对照")
-		cost      = flag.Float64("cost-per-side", 0.0008, "单边综合成本率（手续费+滑点）")
-		nextOpen  = flag.Bool("next-open", true, "true=T日收盘信号、T+1开盘成交；false=同日收盘，仅复现旧口径")
-		maxDays   = flag.Int("max-days", 0, "最多保留末尾N个交易日；0=完整区间")
-		reportDir = flag.String("report-dir", "report", "报告输出目录")
-		timeout   = flag.Duration("timeout", 2*time.Hour, "回测超时")
-		workers   = flag.Int("prefetch-workers", 8, "历史K线并发预拉 worker 数")
+		startRaw          = flag.String("start", "2024-01-01", "回测开始日期 YYYY-MM-DD")
+		endRaw            = flag.String("end", time.Now().Format("2006-01-02"), "回测结束日期 YYYY-MM-DD")
+		minBars           = flag.Int("min-history", 0, "候选ETF最少历史日K；0=对齐实时advice，建议另跑60做可信性对照")
+		cost              = flag.Float64("cost-per-side", 0.0008, "单边综合成本率（手续费+滑点）")
+		nextOpen          = flag.Bool("next-open", true, "true=T日收盘信号、T+1开盘成交；false=同日收盘，仅复现旧口径")
+		maxDays           = flag.Int("max-days", 0, "最多保留末尾N个交易日；0=完整区间")
+		reportDir         = flag.String("report-dir", "report", "报告输出目录")
+		timeout           = flag.Duration("timeout", 2*time.Hour, "回测超时")
+		workers           = flag.Int("prefetch-workers", 8, "历史K线并发预拉 worker 数")
+		stylePreviousRisk = flag.Bool("style-prev-regime", false, "风格对照仅用前一交易日的大盘与资产风控，ETF排名仍以收盘计算")
+		styleCompare      = flag.Bool("style-compare", false, "比较固定21日、固定多周期、弱市切换和MA20预警切换；固定60根成熟期，次日开盘执行")
+		regimeCompare     = flag.Bool("regime-compare", false, "同一排名和T+1执行，比较legacy / asset_v2 / asset_recovery / asset_defensive / sector_momentum风控")
+		historyCache      = flag.String("history-cache", "", "可选：保存/复用本次真实历史JSON，保证各变体使用同一快照")
+		prefetchOnly      = flag.Bool("prefetch-only", false, "只预拉历史并写入--history-cache")
 	)
 	flag.Parse()
 
@@ -55,10 +60,27 @@ func main() {
 		fatalf("--prefetch-workers 必须大于0")
 	}
 
+	if *stylePreviousRisk && !*styleCompare {
+		fatalf("--style-prev-regime 仅适用于 --style-compare")
+	}
+	if *styleCompare && (*regimeCompare || *prefetchOnly || !*nextOpen || *maxDays != 0 || (*minBars != 0 && *minBars != 60)) {
+		fatalf("风格对照使用完整区间、60根成熟期和次日开盘成交，请单独运行")
+	}
+	if *styleCompare {
+		*minBars = 60
+	}
 	poolSize := len(agent.Strategy3Pool)
-	fmt.Printf("=== Go %d只ETF · 聚宽原版21日轮动回测 ===\n", poolSize)
+	if *styleCompare {
+		fmt.Printf("=== Go %d只ETF · 动量风格切换对照 ===\n", poolSize)
+	} else {
+		fmt.Printf("=== Go %d只ETF · 聚宽原版21日轮动回测 ===\n", poolSize)
+	}
 	fmt.Printf("区间: %s ~ %s\n", start.Format("2006-01-02"), end.Format("2006-01-02"))
-	fmt.Printf("ETF池: %d只 · 窗口: 21日 · 过滤: 聚宽激进过热 · 成熟期: %d根K\n", poolSize, *minBars)
+	windows := "21日"
+	if *styleCompare {
+		windows = "21日及10/21/40日"
+	}
+	fmt.Printf("ETF池: %d只 · 窗口: %s · 过滤: 聚宽激进过热 · 成熟期: %d根K\n", poolSize, windows, *minBars)
 	entryMode := "T+1开盘"
 	if !*nextOpen {
 		entryMode = "信号日收盘（旧口径）"
@@ -78,10 +100,95 @@ func main() {
 		codes = append(codes, item.Code)
 	}
 	fmt.Printf("预拉历史K线: %d个代码，并发=%d ...\n", len(codes), *workers)
-	ds, loaded, failed := preloadHistory(baseDS, codes, 800, end, *workers)
+	// 按区间加200个交易日预热；保留冗余，避免三年样本被固定800根截短。
+	historyDays := int(end.Sub(start).Hours()/24)*252/365 + 300
+	if historyDays < 500 {
+		historyDays = 500
+	}
+	var ds *historicalDataSource
+	loaded, failed := 0, 0
+	if *historyCache != "" {
+		if buf, readErr := os.ReadFile(*historyCache); readErr == nil {
+			var cache historySnapshot
+			if err := json.Unmarshal(buf, &cache); err != nil {
+				fatalf("历史缓存无效: %v", err)
+			}
+			if cache.End != end.Format("2006-01-02") || cache.Days < historyDays {
+				fatalf("历史缓存日期/深度不匹配，请使用新的缓存路径")
+			}
+			ds = &historicalDataSource{inner: baseDS, data: cache.Data}
+			for _, code := range codes {
+				if len(cache.Data[code]) > 0 {
+					loaded++
+				} else {
+					failed++
+				}
+			}
+		} else if !os.IsNotExist(readErr) {
+			fatalf("读取历史缓存: %v", readErr)
+		}
+	}
+	if ds == nil {
+		ds, loaded, failed = preloadHistory(baseDS, codes, historyDays, end, *workers)
+		if *historyCache != "" {
+			buf, err := json.Marshal(historySnapshot{End: end.Format("2006-01-02"), Days: historyDays, Data: ds.data})
+			if err != nil {
+				fatalf("编码历史缓存: %v", err)
+			}
+			if err := os.WriteFile(*historyCache, buf, 0o644); err != nil {
+				fatalf("保存历史缓存: %v", err)
+			}
+		}
+	}
 	fmt.Printf("预拉完成: 成功=%d，失败=%d\n", loaded, failed)
 	if loaded <= 1 {
 		fatalf("没有获得可用ETF历史K线，停止回测")
+	}
+	if *prefetchOnly {
+		return
+	}
+	if *styleCompare {
+		ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+		defer cancel()
+		results := map[string]*backtest.Result{}
+		for _, rule := range []string{"single", "multi", "weak", "weak-ma20"} {
+			eng := backtest.NewEngine(ds)
+			eng.CostPerSide = *cost
+			result, err := eng.RunStyleReplay(ctx, start, end, rule, *stylePreviousRisk)
+			if err != nil {
+				fatalf("风格 %s: %v", rule, err)
+			}
+			results[rule] = result
+			fmt.Println("风格对照", rule)
+			printSummary(result)
+		}
+		if err := os.MkdirAll(*reportDir, 0755); err != nil {
+			fatalf("创建报告目录: %v", err)
+		}
+		prefix := "style"
+		if *stylePreviousRisk {
+			prefix = "previous-risk-style"
+		}
+		path := filepath.Join(*reportDir, fmt.Sprintf("%s-%s-%s-cost%.6f.json", prefix, *startRaw, *endRaw, *cost))
+		buf, err := json.Marshal(results)
+		if err != nil {
+			fatalf("编码风格结果: %v", err)
+		}
+		if err := os.WriteFile(path, buf, 0644); err != nil {
+			fatalf("保存风格结果: %v", err)
+		}
+		fmt.Println("风格报告", path)
+		return
+	}
+	if *regimeCompare {
+		if !*nextOpen || *maxDays != 0 {
+			fatalf("风控长样本对照要求 --next-open=true --max-days=0")
+		}
+		if failed != 0 {
+			fatalf("风控对照有%d只历史缺失，先修复取数，避免变更样本池", failed)
+		}
+		runRegimeCompare(ds, start, end, *minBars, *cost, *reportDir, *timeout)
+		return
 	}
 	engine := backtest.NewEngine(ds)
 	engine.Variant = "joinquant"
@@ -121,6 +228,48 @@ func main() {
 	fmt.Println("JSON:", jsonAbs)
 }
 
+type historySnapshot struct {
+	End  string                   `json:"end"`
+	Days int                      `json:"days"`
+	Data map[string][]types.KLine `json:"data"`
+}
+
+func runRegimeCompare(ds datasource.ETFDataSource, start, end time.Time, minBars int, cost float64, dir string, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	results := make(map[string]*backtest.Result)
+	for _, policy := range []string{agent.RegimeLegacy, agent.RegimeAsset, agent.RegimeRecovery, agent.RegimeDefensive, agent.RegimeSector} {
+		eng := backtest.NewEngine(ds)
+		eng.MinHistoryBars, eng.CostPerSide, eng.MaxSamples = minBars, cost, 0
+		r, err := eng.RunRegimeReplay(ctx, start, end, policy)
+		if err != nil {
+			fatalf("风控对照 %s: %v", policy, err)
+		}
+		results[policy] = r
+		fmt.Println("风控规则:", policy)
+		printSummary(r)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		fatalf("创建报告目录: %v", err)
+	}
+	base := filepath.Join(dir, "regime-compare-"+time.Now().Format("20060102-150405"))
+	md := backtest.BuildRegimeCompareMarkdown(results[agent.RegimeLegacy], results[agent.RegimeAsset], agent.RegimeAsset)
+	md += "\n---\n\n" + backtest.BuildRegimeCompareMarkdown(results[agent.RegimeAsset], results[agent.RegimeRecovery], agent.RegimeRecovery)
+	md += "\n---\n\n" + backtest.BuildRegimeCompareMarkdown(results[agent.RegimeLegacy], results[agent.RegimeDefensive], agent.RegimeDefensive)
+	md += "\n---\n\n" + backtest.BuildRegimeCompareMarkdown(results[agent.RegimeDefensive], results[agent.RegimeSector], agent.RegimeSector)
+	if err := os.WriteFile(base+".md", []byte(md), 0o644); err != nil {
+		fatalf("写入比较报告: %v", err)
+	}
+	buf, err := json.MarshalIndent(results, "", "  ")
+	if err != nil {
+		fatalf("编码比较JSON: %v", err)
+	}
+	if err := os.WriteFile(base+".json", buf, 0o644); err != nil {
+		fatalf("写入比较JSON: %v", err)
+	}
+	fmt.Println("风控对照报告:", base+".md")
+}
+
 // historicalDataSource 保存每只ETF截至回测末日的完整历史，按请求AsOf返回尾部切片。
 // 它只优化取数，不改变K线内容、评分或交易逻辑。
 type historicalDataSource struct {
@@ -143,13 +292,10 @@ func (h *historicalDataSource) GetKLineAsOf(code string, days int, asOf time.Tim
 	}
 	endIdx := len(all)
 	if !asOf.IsZero() {
-		endIdx = 0
-		for i := range all {
-			if all[i].Date.After(asOf) {
-				break
-			}
-			endIdx = i + 1
-		}
+		date := asOf.Format("2006-01-02")
+		endIdx = sort.Search(len(all), func(i int) bool {
+			return all[i].Date.Format("2006-01-02") > date
+		})
 	}
 	if endIdx == 0 {
 		return nil, fmt.Errorf("no history for %s as of %s", code, asOf.Format("2006-01-02"))

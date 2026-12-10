@@ -72,16 +72,24 @@ func BuildMarkdown(s *types.AgentState, now time.Time) string {
 		if !s.MarketDataTime.IsZero() {
 			b.WriteString(fmt.Sprintf("- 实时行情最早时间: `%s`\n", s.MarketDataTime.Format("2006-01-02 15:04:05")))
 		}
-		b.WriteString("- 执行口径: **14:50 尾盘预估，建议在 14:56 前完成当日操作**\n")
+		b.WriteString("- 执行口径: **使用本次尾盘快照，建议在 14:56 前完成当日操作**\n")
 		b.WriteString("- 数据状态: **当天日 K 尚未收盘，实时价已覆盖临时 Close；成交量因未完成按中性处理**\n")
 	}
 	b.WriteString("\n---\n\n")
 
+	if s.Screener != nil {
+		b.WriteString("## 板块动量观察\n\n")
+		for _, line := range sectorWatch(s.Screener) {
+			fmt.Fprintf(&b, "- %s\n", line)
+		}
+		b.WriteString("\n观察条件用于下次策略运行时复核，开仓以本次最终建议和总仓位上限为准。\n\n")
+	}
 	writeTargetSummary(&b, s)  // §1 目标 ETF
 	writeTechnical(&b, s.Tech) // §2 技术面持有区间/阻力位
 	writeNews(&b, s.News)      // §3 大面消息摘要
 	writeGlobal(&b, s.Global)
-	writeRegime(&b, s.Regime)       // §x 宏观环境过滤
+	writeRegime(&b, s.Regime) // §x 宏观环境过滤
+	writeCandidateRegimes(&b, s)
 	writeMoneyFlow(&b, s.MoneyFlow) // §x 资金流向
 	writeScreener(&b, s.Screener)
 	writeFinal(&b, s.Final) // §n 综合加权评分
@@ -91,6 +99,28 @@ func BuildMarkdown(s *types.AgentState, now time.Time) string {
 	b.WriteString("\n---\n")
 	b.WriteString("> ⚠️ 本报告由多 Agent + LLM 自动生成，仅供研究参考，不构成投资建议。\n")
 	return b.String()
+}
+
+// sectorWatch 按主排名展示境内行业，持仓追加位不参与板块观察。
+func sectorWatch(sc *types.ScreenerResult) []string {
+	if sc == nil {
+		return nil
+	}
+	var lines []string
+	for i, e := range sc.Top5 {
+		if i >= 5 {
+			break
+		}
+		if !agent.IsDomesticSector(e.ETF) {
+			continue
+		}
+		_, note := agent.SectorMomentumStatus(e)
+		lines = append(lines, fmt.Sprintf("第%d名 · %s · %s（%s） · %s", i+1, e.ETF.Sector, e.ETF.Name, e.ETF.Code, note))
+	}
+	if len(lines) == 0 {
+		return []string{"本次主排名中没有境内行业ETF。"}
+	}
+	return lines
 }
 
 func writeTargetSummary(b *strings.Builder, s *types.AgentState) {
@@ -360,6 +390,10 @@ func writeRegime(b *strings.Builder, r *types.RegimeAnalysis) {
 	b.WriteString("## 五、宏观环境过滤 (RegimeAgent)\n\n")
 	b.WriteString(fmt.Sprintf("- 基准: `%s` · 趋势: **%s** · 评分: **%.2f** · 建议最大仓位: **%.0f%%**\n",
 		r.Benchmark, r.Trend, r.Score, r.PositionCap*100))
+	if r.Trend == "unknown" {
+		b.WriteString("\n> " + indentQuote(r.Summary) + "\n\n")
+		return
+	}
 	b.WriteString("\n| 指标 | 值 |\n|---|---|\n")
 	b.WriteString(fmt.Sprintf("| 价格 vs MA20 | %+.2f%% |\n", r.PriceVsMA20*100))
 	b.WriteString(fmt.Sprintf("| 价格 vs MA60 | %+.2f%% |\n", r.PriceVsMA60*100))
@@ -368,6 +402,23 @@ func writeRegime(b *strings.Builder, r *types.RegimeAnalysis) {
 	if r.Summary != "" {
 		b.WriteString("**研判**\n\n> " + indentQuote(r.Summary) + "\n\n")
 	}
+}
+
+func writeCandidateRegimes(b *strings.Builder, s *types.AgentState) {
+	if s.CandidateRegimes == nil || s.Screener == nil {
+		return
+	}
+	if s.MarketRegime != nil {
+		b.WriteString("沪深300市场背景：" + s.MarketRegime.Summary + "\n\n")
+	}
+	b.WriteString("候选保持量化排名；最佳目标选择排名最高且风控允许新增的主候选。各单只上限不能相加，合计仍受最终策略上限约束。\n\n")
+	b.WriteString("| ETF | 资产组 | 风险基准 | 趋势 | 上限 | 已完成日K |\n|---|---|---|---|---|---|\n")
+	for _, e := range s.Screener.Top5 {
+		if r := s.CandidateRegimes[e.ETF.Code]; r != nil {
+			b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %.0f%% | %s |\n", e.ETF.Code, r.RiskGroup, r.Benchmark, r.Trend, r.PositionCap*100, r.AsOfDate))
+		}
+	}
+	b.WriteString("\n")
 }
 
 // writeMoneyFlow 输出资金流向（北向 / ETF 申赎 / 主力）。
@@ -424,7 +475,7 @@ func writeHoldAdvice(b *strings.Builder, s *types.AgentState) {
 		}
 	}
 	if bestCode != "" {
-		b.WriteString(fmt.Sprintf("- 当日策略 Top1：%s(`%s`)\n\n", bestName, bestCode))
+		b.WriteString(fmt.Sprintf("- 当日策略主目标：%s(`%s`)\n\n", bestName, bestCode))
 	}
 	b.WriteString("> 提示：本系统不会保存您的任何持仓信息，`--current-hold` 仅在本次会话使用。\n\n")
 }

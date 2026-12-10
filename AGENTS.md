@@ -121,7 +121,7 @@ types/        共享类型
 
 ### 5.3 A/B 对比报告（已有）
 
-`--bt-variant=both_p1` 已经支持 P0 vs P1 对比（[main.go](main.go) `runBacktest`）。**新加因子必须复用这套对比**，不要为了出"漂亮数字"换样本区间。
+`--bt-variant=both_p1` 已经支持 P0 vs P1 对比（[momentum/run.go](momentum/run.go) `runBacktest`）。**新加因子必须复用这套对比**，不要为了出"漂亮数字"换样本区间。
 
 ---
 

@@ -195,6 +195,8 @@ func applyPreOpenDecisionLimit(out *types.PreOpenAnalysis, state *types.AgentSta
 	}
 	for i := range out.Snapshots {
 		s := &out.Snapshots[i]
+		candidateReco := CapRecommendation(reco, RegimeForCode(state, s.ETFCode))
+		candidateAllowBuy := allowBuy && (candidateReco == "buy" || candidateReco == "strong_buy")
 		if _, held := holds[s.ETFCode]; held && (s.HoldAction == "trim" || s.HoldAction == "rotate") {
 			applyReduceRule(s, types.HoldReview{Action: s.HoldAction})
 			changed = true
@@ -206,11 +208,12 @@ func applyPreOpenDecisionLimit(out *types.PreOpenAnalysis, state *types.AgentSta
 			applyVerdictRule(s, out.Market.GapPct, holds)
 			changed = true
 		}
-		if allowBuy {
+		if candidateAllowBuy {
 			continue
 		}
+		changed = true
 		s.AdjEntry = 0
-		if reco == "avoid" {
+		if candidateReco == "avoid" {
 			s.Verdict = "abandon"
 			s.Note = "主报告风险否决，暂停新开仓与轮动买入"
 		} else {

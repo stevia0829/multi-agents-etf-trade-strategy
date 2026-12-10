@@ -20,6 +20,7 @@ type htmlReport struct {
 	State                                              *types.AgentState
 	Final                                              *types.FinalDecision
 	Factors                                            []htmlFactor
+	SectorWatch                                        []string
 	Holds                                              []types.HoldAdvice
 }
 
@@ -42,6 +43,7 @@ func BuildHTML(state *types.AgentState, now time.Time) (string, error) {
 		v.Title = "ETF 尾盘策略报告"
 	}
 	if state.Screener != nil {
+		v.SectorWatch = sectorWatch(state.Screener)
 		v.AsOf = state.Screener.AsOfDate.Format("2006-01-02")
 	}
 	if !state.MarketDataTime.IsZero() {
@@ -118,9 +120,9 @@ func BuildHTML(state *types.AgentState, now time.Time) (string, error) {
 		},
 		"tone": func(s string) string {
 			switch s {
-			case "avoid", "risk_off":
+			case "avoid", "risk_off", "unknown":
 				return "risk"
-			case "hold", "bear":
+			case "hold", "bear", "recovering", agent.RegimeSector:
 				return "watch"
 			case "buy", "strong_buy", "bull":
 				return "positive"
@@ -144,6 +146,10 @@ func BuildHTML(state *types.AgentState, now time.Time) (string, error) {
 			switch s {
 			case "risk_off":
 				return "风险回避"
+			case agent.RegimeSector:
+				return "板块动量 · 限仓试探"
+			case "recovering":
+				return "弱市修复 · 限仓"
 			case "bear":
 				return "弱势"
 			case "bull":
@@ -202,8 +208,9 @@ const reportHTML = `<!doctype html>
 {{if eq .State.RunMode "close-preview"}}<div class="notice">尾盘预估 · {{if .DataTime}}行情最早时间 {{.DataTime}}。{{end}}当天日K尚未收盘，实时价覆盖临时收盘价，成交量按中性处理。此页不是正式收盘确认。</div>{{end}}
 <section class="hero"><div class="card decision"><span class="pill">{{if eq .Final.Recommendation "avoid"}}先看风险，再看机会{{else}}规则结论 · 执行前复核{{end}}</span><h2>{{label .Final.Recommendation}}</h2><p>{{.Action}}</p><div class="statrow"><div><span class="meta">综合加权分</span><div class="big">{{num .Final.OverallScore}}<span style="font-size:14px"> / 100</span></div></div><div><span class="meta">策略仓位上限</span><div class="big">{{with .State.Regime}}{{pct .PositionCap}}{{else}}—{{end}}</div></div></div><p class="subscore">基础建议：{{label .Final.BaseRecommendation}} → 风险过滤后：{{label .Final.Recommendation}}</p></div>
 <aside class="card"><h3>为什么是这个结论</h3><ul class="notes">{{range .Final.DecisionNotes}}<li>{{.}}</li>{{else}}<li>暂无额外风险过滤说明；请同时查看市场状态和候选数据完整性。</li>{{end}}</ul><p class="small">综合分描述标的强弱，最终动作还受宏观风险、溢价和回撤冷却限制。策略仓位上限针对本策略资金。</p></aside></section>
+{{with .SectorWatch}}<div class="section-title"><h2>板块动量观察</h2></div><section class="card"><ul class="notes">{{range .}}<li>{{.}}</li>{{end}}</ul><p class="small">观察条件用于下次策略运行时复核，开仓以本次最终建议和总仓位上限为准。</p></section>{{end}}
 <div class="section-title"><h2>评分与市场状态</h2><span>评分与明细使用同一计算口径</span></div><section class="grid"><div class="card"><h3>六项因子贡献</h3><div class="table-wrap"><table><thead><tr><th>维度</th><th>子分</th><th>权重</th><th>相对调整</th><th>贡献</th></tr></thead><tbody>{{range .Factors}}<tr><td>{{.Name}}</td><td class="number">{{num .Score}}</td><td>{{pct .Weight}}</td><td>{{adj .Adjustment}}</td><td class="number">{{num .Part}}<span class="bar"><i style="width:{{bar .Score}}%"></i></span></td></tr>{{end}}<tr class="total"><td colspan="4">综合加权分</td><td>{{num .Final.OverallScore}}</td></tr></tbody></table></div></div>
-<div class="card"><h3>宏观风险过滤</h3>{{with .State.Regime}}<p><span class="pill {{tone .Trend}}">{{trend .Trend}}</span> <span class="small">基准 {{.Benchmark}}</span></p><div class="metrics"><div class="metric"><span class="small">价格相对20日线</span><strong>{{signedPct .PriceVsMA20}}</strong></div><div class="metric"><span class="small">价格相对60日线</span><strong>{{signedPct .PriceVsMA60}}</strong></div><div class="metric"><span class="small">价格相对120日线</span><strong>{{signedPct .PriceVsMA120}}</strong></div><div class="metric"><span class="small">近60日最大回撤</span><strong>{{pct .DrawDown60}}</strong></div></div><p class="small">价格低于120日线且近60日最大回撤达到8%，触发风险回避。窗口内最大回撤不会因单日反弹立即消失。</p>{{else}}<p class="small">宏观数据未提供，不能将其解释为风险已经解除。</p>{{end}}</div></section>
+<div class="card"><h3>宏观风险过滤 · 目标适用规则</h3>{{with .State.Regime}}<p><span class="pill {{tone .Trend}}">{{trend .Trend}}</span> <span class="small">基准 {{.Benchmark}}</span></p>{{if ne .Trend "unknown"}}<div class="metrics"><div class="metric"><span class="small">价格相对20日线</span><strong>{{signedPct .PriceVsMA20}}</strong></div><div class="metric"><span class="small">价格相对60日线</span><strong>{{signedPct .PriceVsMA60}}</strong></div><div class="metric"><span class="small">价格相对120日线</span><strong>{{signedPct .PriceVsMA120}}</strong></div><div class="metric"><span class="small">近60日最大回撤</span><strong>{{pct .DrawDown60}}</strong></div></div>{{end}}<p class="small">{{.Summary}}</p>{{else}}<p class="small">宏观数据未提供，不能将其解释为风险已经解除。</p>{{end}}{{with .State.MarketRegime}}<p class="small">沪深300市场背景：{{trend .Trend}} · 上限 {{pct .PositionCap}}</p>{{end}}{{if .State.CandidateRegimes}}<p class="small">各资产独立过滤，单只上限不能相加，合计受策略总上限约束。</p><div class="table-wrap"><table><thead><tr><th>ETF</th><th>风险基准</th><th>趋势</th><th>上限</th><th>已完成日K</th></tr></thead><tbody>{{range .State.Screener.Top5}}{{$code := .ETF.Code}}{{with index $.State.CandidateRegimes $code}}<tr><td>{{$code}}</td><td>{{.Benchmark}}</td><td>{{trend .Trend}}</td><td>{{pct .PositionCap}}</td><td>{{.AsOfDate}}</td></tr>{{end}}{{end}}</tbody></table></div>{{end}}</div></section>
 <div class="section-title"><h2>当前持仓复核</h2><span>缺数据不等于0分，也不等于趋势失效</span></div><section class="grid"><div class="card"><h3>逐项评审</h3>{{range .Final.HoldReviews}}<article class="review"><div class="review-head"><strong>{{.ETFName}} <span class="small">{{.ETFCode}}</span></strong><span class="pill">{{.ActionDesc}}</span></div><div class="small">{{rank .}} · 量化分 {{reviewScore .}} · 技术趋势 {{trend .TechTrend}}</div><p>{{.Rationale}}</p></article>{{else}}<p class="small">本次未提供可评审的持仓数据。</p>{{end}}</div><div class="card"><h3>与策略候选的对照</h3>{{range .Holds}}<article class="review"><strong>{{.CurrentHold}}</strong><p>{{.Suggestion}}</p></article>{{else}}<p class="small">未提供当前持仓对照。持仓由本次输入决定，请核对代码及数量是否仍有效。</p>{{end}}</div></section>
 <div class="section-title"><h2>候选观察池</h2><span>候选排名不等同于允许买入</span></div><section class="card"><div class="table-wrap"><table><thead><tr><th>标的 / 代码</th><th>板块</th><th>参考价格</th><th>量化分</th><th>动量状态</th><th>溢价</th></tr></thead><tbody>{{with .State.Screener}}{{range .Top5}}<tr><td class="fund">{{.ETF.Name}}<span class="code">{{.ETF.Code}}{{if .IsCurrentHold}} · 当前持仓{{end}}</span></td><td>{{.ETF.Sector}}</td><td class="number">{{price .ETF.Price}}</td><td>{{num .Score}}</td><td>{{.ActionDesc}}</td><td>{{if gt .ETF.IOPV 0.0}}{{signedPct .ETF.PremiumPct}}{{else}}—{{end}}</td></tr>{{end}}{{end}}</tbody></table></div>
 <details><summary>目标标的参考价位{{if eq .Final.Recommendation "avoid"}} · 当前不执行买入{{end}}</summary><p class="small">{{.Final.TargetETF.ETF.Name}} {{.Final.TargetETF.ETF.Code}}。最终建议为回避或观察时，以下数值不构成有效买入计划。</p><div class="prices"><div><span class="small">入场参考</span><strong>{{price .Final.EntryPrice}}</strong></div><div><span class="small">止损参考</span><strong>{{price .Final.StopLoss}}</strong></div><div><span class="small">止盈参考</span><strong>{{price .Final.TakeProfit}}</strong></div></div></details></section>

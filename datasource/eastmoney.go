@@ -167,8 +167,8 @@ func (e *EastMoneyDataSource) GetKLineAsOf(code string, days int, asOf time.Time
 // fetchChunkedKLine 分块拉取 K 线并合并。
 // 把 days 拆成 ≤ 320 根的块，每块以不同 asOf 拉取，按日期去重。
 func (e *EastMoneyDataSource) fetchChunkedKLine(code string, days int, asOf time.Time) []types.KLine {
-	const chunkSize = 300  // 每块 300 根（≤ API 上限）
-	const calendarRatio = 1.5  // 交易日 → 日历日换算
+	const chunkSize = 300     // 每块 300 根（≤ API 上限）
+	const calendarRatio = 1.5 // 交易日 → 日历日换算
 
 	endDate := asOf
 	if endDate.IsZero() {
@@ -254,7 +254,7 @@ func (e *EastMoneyDataSource) fetchChunkedKLine(code string, days int, asOf time
 // 字段不齐 / IOPV=0 / 网络失败均返回 error，由调用方决定是否退化为忽略。
 func (e *EastMoneyDataSource) FetchRealtimeQuote(code string) (RealtimeQuote, error) {
 	prefix := "sh"
-	if strings.HasPrefix(code, "159") || strings.HasPrefix(code, "15") || strings.HasPrefix(code, "0") || strings.HasPrefix(code, "30") {
+	if strings.HasPrefix(code, "15") || strings.HasPrefix(code, "16") || strings.HasPrefix(code, "0") || strings.HasPrefix(code, "30") {
 		prefix = "sz"
 	}
 	url := fmt.Sprintf("https://qt.gtimg.cn/q=%s%s", prefix, code)
@@ -307,7 +307,7 @@ func (e *EastMoneyDataSource) FetchRealtimeQuote(code string) (RealtimeQuote, er
 // 否则刚性类型会因为 qt 是 object 而整体 Unmarshal 失败 → fallthrough 到 mock。
 func (e *EastMoneyDataSource) fetchTencentKLine(code string, days int, asOf time.Time) []types.KLine {
 	prefix := "sh"
-	if strings.HasPrefix(code, "159") || strings.HasPrefix(code, "15") || strings.HasPrefix(code, "0") || strings.HasPrefix(code, "30") {
+	if strings.HasPrefix(code, "15") || strings.HasPrefix(code, "16") || strings.HasPrefix(code, "0") || strings.HasPrefix(code, "30") {
 		prefix = "sz"
 	}
 	endStr := ""
@@ -373,7 +373,7 @@ func (e *EastMoneyDataSource) fetchTencentKLine(code string, days int, asOf time
 // fetchEastMoneyKLine 备用源：EastMoney 历史 K 线接口（部分网络环境会返回空 body）
 func (e *EastMoneyDataSource) fetchEastMoneyKLine(code string, days int, asOf time.Time) []types.KLine {
 	secid := "1." + code
-	if strings.HasPrefix(code, "159") || strings.HasPrefix(code, "15") {
+	if strings.HasPrefix(code, "15") || strings.HasPrefix(code, "16") {
 		secid = "0." + code
 	}
 	endStr := "20500101"

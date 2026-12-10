@@ -253,7 +253,7 @@ func parseNorthboundLines(cacheKey string, lines []string, want int) ([]Northbou
 //   - 沪市 (5/6 开头) → "1.xxxxxx"
 //   - 深市 (1/0/3 开头) → "0.xxxxxx"
 func etfSecid(code string) string {
-	if strings.HasPrefix(code, "159") || strings.HasPrefix(code, "15") ||
+	if strings.HasPrefix(code, "15") || strings.HasPrefix(code, "16") ||
 		strings.HasPrefix(code, "0") || strings.HasPrefix(code, "30") {
 		return "0." + code
 	}

@@ -79,3 +79,24 @@ func TestReportsShowIndexDatesSourcesAndMissingValues(t *testing.T) {
 		t.Fatal("missing data shown as flat market")
 	}
 }
+
+func TestSectorWatchVisibleDuringAvoid(t *testing.T) {
+	st := mkState()
+	e := st.Screener.Best
+	e.ETF.Code, e.ETF.Sector, e.ETF.Name, e.Action = "512690", "消费", "酒ETF", "strong_buy"
+	e.ETF.History = make([]types.KLine, 60)
+	e.ETF.History[59].Close = .456
+	st.Screener.Top5 = append(st.Screener.Top5, e)
+	st.Final.Recommendation = "avoid"
+	html, err := BuildHTML(st, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, page := range []string{html, BuildMarkdown(st, time.Now())} {
+		for _, want := range []string{"板块动量观察", "第2名 · 消费 · 酒ETF（512690）", "趋势与21日动量均已确认", "暂停新"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("missing %q", want)
+			}
+		}
+	}
+}

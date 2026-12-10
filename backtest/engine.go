@@ -62,24 +62,44 @@ type Result struct {
 	Trades    []Trade           `json:"trades"`
 
 	// ── 新增：风险与基准指标 ─────────────────────────────────────────
-	EquityCurve     []EquityPoint `json:"equity_curve"`
-	FinalEquity     float64       `json:"final_equity"`  // 最终累计净值
-	TotalReturn     float64       `json:"total_return"`  // 累计收益率 = FinalEquity-1
-	AnnualReturn    float64       `json:"annual_return"` // 年化收益（按交易日跨度推算）
-	MaxDrawdown     float64       `json:"max_drawdown"`  // 最大回撤（正数表示回撤幅度）
-	MaxDrawdownDate time.Time     `json:"max_drawdown_date"`
-	Calmar          float64       `json:"calmar"`           // 年化 / |MDD|
-	Sortino         float64       `json:"sortino"`          // 平均收益 / 下行波动 × sqrt(N)
-	ProfitFactor    float64       `json:"profit_factor"`    // 总盈利 / |总亏损|
-	AvgWin          float64       `json:"avg_win"`          // 平均盈利
-	AvgLoss         float64       `json:"avg_loss"`         // 平均亏损（负数）
-	WinLossRatio    float64       `json:"win_loss_ratio"`   // 平均盈利 / |平均亏损|
-	BenchmarkCode   string        `json:"benchmark_code"`   // 基准 ETF 代码
-	BenchmarkReturn float64       `json:"benchmark_return"` // 基准 buy & hold 收益
-	Alpha           float64       `json:"alpha"`            // 策略 - 基准
-	CostPerSide     float64       `json:"cost_per_side"`    // 单边成本（已扣除）
-	EntryNextOpen   bool          `json:"entry_next_open"`  // true=T 日信号、T+1 开盘成交
-	MinHistoryBars  int           `json:"min_history_bars"` // ETF 进入排名前的最少历史 K 线数
+	StyleSignals         []agent.StyleSignal   `json:"style_signals,omitempty"`
+	EquityCurve          []EquityPoint         `json:"equity_curve"`
+	FinalEquity          float64               `json:"final_equity"`  // 最终累计净值
+	TotalReturn          float64               `json:"total_return"`  // 累计收益率 = FinalEquity-1
+	AnnualReturn         float64               `json:"annual_return"` // 年化收益（按交易日跨度推算）
+	MaxDrawdown          float64               `json:"max_drawdown"`  // 最大回撤（正数表示回撤幅度）
+	MaxDrawdownDate      time.Time             `json:"max_drawdown_date"`
+	Calmar               float64               `json:"calmar"`           // 年化 / |MDD|
+	Sortino              float64               `json:"sortino"`          // 平均收益 / 下行波动 × sqrt(N)
+	ProfitFactor         float64               `json:"profit_factor"`    // 总盈利 / |总亏损|
+	AvgWin               float64               `json:"avg_win"`          // 平均盈利
+	AvgLoss              float64               `json:"avg_loss"`         // 平均亏损（负数）
+	WinLossRatio         float64               `json:"win_loss_ratio"`   // 平均盈利 / |平均亏损|
+	BenchmarkCode        string                `json:"benchmark_code"`   // 基准 ETF 代码
+	BenchmarkReturn      float64               `json:"benchmark_return"` // 基准 buy & hold 收益
+	Alpha                float64               `json:"alpha"`            // 策略 - 基准
+	CostPerSide          float64               `json:"cost_per_side"`    // 单边成本（已扣除）
+	EntryNextOpen        bool                  `json:"entry_next_open"`  // true=T 日信号、T+1 开盘成交
+	MinHistoryBars       int                   `json:"min_history_bars"` // ETF 进入排名前的最少历史 K 线数
+	Policy               string                `json:"policy,omitempty"`
+	Entries              int                   `json:"entries,omitempty"`
+	Orders               int                   `json:"orders,omitempty"`
+	Turnover             float64               `json:"turnover,omitempty"` // 单边成交额/成交前净值的累计和
+	CashDays             int                   `json:"cash_days,omitempty"`
+	MaxRecoveryDays      int                   `json:"max_recovery_days,omitempty"` // 最长已完成的回撤恢复交易日
+	UnderwaterDays       int                   `json:"underwater_days,omitempty"`   // 期末尚未恢复的交易日
+	DelayedExecutionDays int                   `json:"delayed_execution_days,omitempty"`
+	StaleMarkDays        int                   `json:"stale_mark_days,omitempty"`
+	OpenPosition         string                `json:"open_position,omitempty"`
+	ReplayWarnings       []string              `json:"replay_warnings,omitempty"`
+	ByYear               map[string]ReplayYear `json:"by_year,omitempty"`
+}
+
+type ReplayYear struct {
+	TradingDays int     `json:"trading_days"`
+	TotalReturn float64 `json:"total_return"`
+	Sharpe      float64 `json:"sharpe"`
+	MaxDrawdown float64 `json:"max_drawdown"`
 }
 
 type Bucket struct {
@@ -124,7 +144,7 @@ type Engine struct {
 }
 
 func NewEngine(ds datasource.ETFDataSource) *Engine {
-	return &Engine{
+	e := &Engine{
 		DS:             ds,
 		Screener:       agent.NewScreenerAgent(ds),
 		Regime:         agent.NewRegimeAgent(ds),
@@ -138,6 +158,8 @@ func NewEngine(ds datasource.ETFDataSource) *Engine {
 		EntryNextOpen:  true,
 		MinHistoryBars: 60,
 	}
+	e.Regime.Policy = agent.RegimeLegacy
+	return e
 }
 
 // Run 在 [start, end] 区间内**每个交易日**逐日跑回测（状态化）。
@@ -1418,6 +1440,455 @@ func BuildP1CompareMarkdown(v3, v3p1 *Result) string {
 		b.WriteString("- 综合判断：P1 在该区间未带来明显改善，需要扩大样本/区间再做结论。\n")
 	}
 	return b.String()
+}
+
+// RunRegimeReplay 是风险层的公共执行对照，不模拟新闻/LLM/实时溢价，也不宣称等同完整advice收益。
+// 三个规则复用相同Screener排名；买卖均T+1开盘，现金与份额逐日盯市，仅目标或上限改变时交易。
+// 不复用旧状态机的收盘卖出/净值重建，以免将执行差异误认为风控改进。
+func (e *Engine) RunRegimeReplay(ctx context.Context, start, end time.Time, policy string) (*Result, error) {
+	if !agent.ValidRegimePolicy(policy) {
+		return nil, fmt.Errorf("invalid regime policy %s", policy)
+	}
+	calendar, err := e.regimeCalendar(start, end)
+	if err != nil {
+		return nil, err
+	}
+	screener := agent.NewScreenerAgent(e.DS)
+	screener.Rotation.Params.MinHistoryBars = e.MinHistoryBars
+	regime := agent.NewRegimeAgent(e.DS)
+	regime.Policy = policy
+	signal := func(d time.Time, held string, heldCap float64) (regimeReplayTarget, error) {
+		// 用已完成收盘锚点，禁止把历史早盘当作能看到当日收盘。
+		china, _ := time.LoadLocation("Asia/Shanghai")
+		anchor, _ := time.ParseInLocation("2006-01-02 15:04", d.Format("2006-01-02")+" 15:10", china)
+		screener.AsOf, regime.AsOf = anchor, anchor
+		scr, err := screener.Run(ctx)
+		if err != nil {
+			return regimeReplayTarget{}, err
+		}
+		if scr == nil || len(scr.Top5) == 0 {
+			return regimeReplayTarget{}, nil
+		}
+		_, risks := regime.RunForCandidates(ctx, scr.Top5)
+		if policy != agent.RegimeLegacy {
+			agent.SelectRiskEligible(scr, risks, screener.TopN)
+		}
+		risk := risks[scr.Best.ETF.Code]
+		if risk == nil {
+			return regimeReplayTarget{}, fmt.Errorf("missing risk for best")
+		}
+		if risk.Trend == "unknown" {
+			// 数据缺失只禁止新增，不把缺失本身当作已有持仓的卖出信号。
+			return regimeReplayTarget{code: held, cap: heldCap}, nil
+		}
+		if agent.CapRecommendation("buy", risk) != "buy" {
+			if risk.Trend != "bear" || held != scr.Best.ETF.Code {
+				return regimeReplayTarget{}, nil
+			}
+		}
+		return regimeReplayTarget{code: scr.Best.ETF.Code, name: scr.Best.ETF.Name, sector: scr.Best.ETF.Sector,
+			cap: risk.PositionCap, trend: risk.Trend, score: scr.Best.Score, signalDate: d}, nil
+	}
+	r, err := e.replayRegimeSignals(ctx, calendar, signal)
+	if err != nil {
+		return nil, err
+	}
+	r.Policy, r.MinHistoryBars = policy, e.MinHistoryBars
+	return r, nil
+}
+
+func (e *Engine) regimeCalendar(start, end time.Time) ([]types.KLine, error) {
+	need := int(end.Sub(start).Hours()/24) + 300
+	all, err := e.DS.GetKLineAsOf(e.Benchmark, need, end)
+	if err != nil {
+		return nil, err
+	}
+	var calendar []types.KLine
+	warmup := 0
+	for _, k := range all {
+		date := k.Date.Format("2006-01-02")
+		if date < start.Format("2006-01-02") {
+			warmup++
+			continue
+		}
+		if date <= end.Format("2006-01-02") && !k.IsPartial {
+			calendar = append(calendar, k)
+		}
+	}
+	if warmup < 130 || len(calendar) < 2 {
+		return nil, fmt.Errorf("insufficient real benchmark calendar/warmup: %d/%d", len(calendar), warmup)
+	}
+	if calendar[0].Date.After(start.AddDate(0, 0, 14)) || calendar[len(calendar)-1].Date.Before(end.AddDate(0, 0, -14)) {
+		return nil, fmt.Errorf("benchmark does not cover requested interval")
+	}
+	return calendar, nil
+}
+
+// RunStyleReplay 按单账户逐日成交。只变更排名风格且目标、仓位上限相同时不产生订单。
+func (e *Engine) RunStyleReplay(ctx context.Context, start, end time.Time, rule string, previousRisk bool) (*Result, error) {
+	calendar, err := e.regimeCalendar(start, end)
+	if err != nil {
+		return nil, err
+	}
+	china, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		return nil, err
+	}
+	var previousClose time.Time
+	var signals []agent.StyleSignal
+	r, err := e.replayRegimeSignals(ctx, calendar, func(day time.Time, held string, heldCap float64) (regimeReplayTarget, error) {
+		closeTime := time.Date(day.Year(), day.Month(), day.Day(), 15, 10, 0, 0, china)
+		anchor := closeTime
+		if previousRisk {
+			anchor = time.Date(day.Year(), day.Month(), day.Day(), 14, 55, 0, 0, china)
+		}
+		s, err := agent.EvaluateStyleSignal(ctx, e.DS, rule, day, anchor, previousClose, held)
+		if err != nil {
+			return regimeReplayTarget{}, err
+		}
+		previousClose = closeTime
+		signals = append(signals, s)
+		cap := s.Cap
+		if s.KeepAllocation {
+			cap = heldCap
+		}
+		return regimeReplayTarget{code: s.Target, name: s.Name, sector: s.Sector, trend: s.AssetTrend, score: s.Score, cap: cap, signalDate: day}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.StyleSignals, r.MinHistoryBars, r.Policy = signals, 60, agent.RegimeDefensive
+	return r, nil
+}
+
+type regimeReplayTarget struct {
+	code, name, sector, trend string
+	cap, score                float64
+	signalDate                time.Time
+}
+
+func (e *Engine) replayRegimeSignals(ctx context.Context, calendar []types.KLine, signal func(time.Time, string, float64) (regimeReplayTarget, error)) (*Result, error) {
+	if len(calendar) < 2 {
+		return nil, fmt.Errorf("need at least two real trading dates")
+	}
+	if e.CostPerSide < 0 || e.CostPerSide >= 1 {
+		return nil, fmt.Errorf("invalid cost")
+	}
+	r := &Result{StartDate: calendar[0].Date, EndDate: calendar[len(calendar)-1].Date, BenchmarkCode: e.Benchmark, CostPerSide: e.CostPerSide, EntryNextOpen: true}
+	quote := func(code string, d time.Time, open bool) (float64, error) {
+		bars, err := e.DS.GetKLineAsOf(code, 1, d.Add(23*time.Hour))
+		if err != nil || len(bars) == 0 {
+			return 0, nil // 无报价不成交，单独记录；不以旧价伪造成交。
+		}
+		k := bars[len(bars)-1]
+		if !sameDay(k.Date, d) || k.IsPartial {
+			return 0, nil
+		}
+		price := k.Close
+		if open {
+			price = k.Open
+		}
+		if price <= 0 || math.IsNaN(price) || math.IsInf(price, 0) {
+			return 0, fmt.Errorf("invalid or stale execution/mark quote %s %s", code, d.Format("2006-01-02"))
+		}
+		return price, nil
+	}
+	cash, quantity, basis, entryPrice, lastMark := 1.0, 0.0, 0.0, 0.0, 0.0
+	held, pending := regimeReplayTarget{}, regimeReplayTarget{}
+	entryDate, entryDay := time.Time{}, 0
+	sell := func(q, price float64, d time.Time, day int, reason string) {
+		if q <= 1e-12 {
+			return
+		}
+		nav := cash + quantity*price
+		fraction := q / quantity
+		paid := basis * fraction
+		proceeds := q * price * (1 - e.CostPerSide)
+		net := proceeds/paid - 1
+		r.Trades = append(r.Trades, Trade{AsOf: held.signalDate, EntryDate: entryDate, ExitDate: d, BestCode: held.code,
+			BestName: held.name, Sector: held.sector, QuantScore: held.score, Recommendation: "buy", RegimeTrend: held.trend,
+			PositionCap: held.cap, EntryPrice: entryPrice, ExitPrice: price, HoldDays: day - entryDay + 1,
+			RawReturnPct: price/entryPrice - 1, WeightedReturn: net, Win: net > 0, ExitReason: reason})
+		r.Orders++
+		r.Turnover += q * price / nav
+		cash += proceeds
+		quantity -= q
+		basis -= paid
+		if quantity < 1e-12 {
+			quantity, basis, entryPrice = 0, 0, 0
+			held = regimeReplayTarget{}
+		}
+	}
+	for i, k := range calendar {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		d := k.Date
+		blocked := false
+		if i > 0 {
+			if pending.cap <= 0 {
+				pending.code = ""
+			}
+			if quantity > 0 && held.code != pending.code {
+				price, err := quote(held.code, d, true)
+				if err != nil {
+					return nil, err
+				}
+				if price > 0 {
+					sell(quantity, price, d, i, "signal_or_risk_change")
+				} else {
+					blocked = true
+					r.DelayedExecutionDays++
+					r.ReplayWarnings = append(r.ReplayWarnings, d.Format("2006-01-02")+" "+held.code+" 无开盘报价，卖出延后")
+				}
+			}
+			// 同资产同上限不再平衡，避免把正常价格变动变成每日换手。
+			if !blocked && pending.code != "" && (held.code != pending.code || math.Abs(held.cap-pending.cap) > 1e-9) {
+				price, err := quote(pending.code, d, true)
+				if err != nil {
+					return nil, err
+				}
+				if price == 0 {
+					r.DelayedExecutionDays++
+					r.ReplayWarnings = append(r.ReplayWarnings, d.Format("2006-01-02")+" "+pending.code+" 无开盘报价，取消本次调仓")
+				} else {
+					nav := cash + quantity*price
+					target := pending.cap * nav / price
+					if target >= quantity {
+						target = pending.cap * (nav + e.CostPerSide*quantity*price) / (price * (1 + pending.cap*e.CostPerSide))
+					} else {
+						target = pending.cap * (nav - e.CostPerSide*quantity*price) / (price * (1 - pending.cap*e.CostPerSide))
+					}
+					if target < quantity {
+						sell(quantity-target, price, d, i, "cap_reduction")
+					}
+					if target > quantity+1e-12 {
+						delta := target - quantity
+						paid := delta * price * (1 + e.CostPerSide)
+						if paid > cash+1e-9 {
+							return nil, fmt.Errorf("insufficient cash")
+						}
+						if quantity == 0 {
+							entryDate, entryDay = d, i
+						}
+						entryPrice = (entryPrice*quantity + delta*price) / target
+						cash -= paid
+						quantity = target
+						basis += paid
+						r.Orders++
+						r.Entries++
+						r.Turnover += delta * price / nav
+					}
+					held = pending
+					lastMark = price
+				}
+			}
+		}
+		nav := cash
+		if quantity > 0 {
+			price, err := quote(held.code, d, false)
+			if err != nil {
+				return nil, err
+			}
+			if price == 0 {
+				r.StaleMarkDays++
+				r.ReplayWarnings = append(r.ReplayWarnings, d.Format("2006-01-02")+" "+held.code+" 无收盘报价，仅沿用最近估值，不视为可成交")
+				nav += quantity * lastMark
+				if i == len(calendar)-1 {
+					r.OpenPosition = held.code
+				}
+			} else if i == len(calendar)-1 {
+				sell(quantity, price, d, i, "end_of_range")
+				nav = cash
+			} else {
+				nav += quantity * price
+				lastMark = price
+			}
+		} else {
+			r.CashDays++
+		}
+		if nav <= 0 || math.IsNaN(nav) || math.IsInf(nav, 0) {
+			return nil, fmt.Errorf("invalid NAV")
+		}
+		r.EquityCurve = append(r.EquityCurve, EquityPoint{Date: d, Equity: nav})
+		if i < len(calendar)-1 {
+			var err error
+			pending, err = signal(d, held.code, held.cap)
+			if err != nil {
+				return nil, err
+			}
+			if pending.cap < 0 || pending.cap > 1 {
+				return nil, fmt.Errorf("invalid position cap")
+			}
+		}
+	}
+	// 基准同样从第一个可执行开盘买入，区间末收盘退出并计双边费用。
+	r.BenchmarkReturn = calendar[len(calendar)-1].Close/calendar[1].Open*(1-e.CostPerSide)/(1+e.CostPerSide) - 1
+	summarizeRegimeReplay(r)
+	r.ByYear = regimeReplayYears(r.EquityCurve)
+	return r, nil
+}
+
+func regimeReplayYears(curve []EquityPoint) map[string]ReplayYear {
+	type accumulator struct {
+		stats                             ReplayYear
+		initial, last, peak, sum, squares float64
+		count                             int
+	}
+	groups := map[string]*accumulator{}
+	previous := 1.0
+	for i, p := range curve {
+		year := p.Date.Format("2006")
+		g := groups[year]
+		if g == nil {
+			g = &accumulator{initial: previous, peak: previous}
+			groups[year] = g
+		}
+		g.stats.TradingDays++
+		if i > 0 {
+			v := p.Equity/previous - 1
+			g.sum += v
+			g.squares += v * v
+			g.count++
+		}
+		if p.Equity > g.peak {
+			g.peak = p.Equity
+		}
+		if dd := 1 - p.Equity/g.peak; dd > g.stats.MaxDrawdown {
+			g.stats.MaxDrawdown = dd
+		}
+		previous, g.last = p.Equity, p.Equity
+	}
+	out := map[string]ReplayYear{}
+	for year, g := range groups {
+		g.stats.TotalReturn = g.last/g.initial - 1
+		if g.count > 1 {
+			variance := (g.squares - g.sum*g.sum/float64(g.count)) / float64(g.count-1)
+			if variance > 0 {
+				g.stats.Sharpe = g.sum / float64(g.count) / math.Sqrt(variance) * math.Sqrt(252)
+			}
+		}
+		out[year] = g.stats
+	}
+	return out
+}
+
+func summarizeRegimeReplay(r *Result) {
+	r.FinalEquity = r.EquityCurve[len(r.EquityCurve)-1].Equity
+	r.TotalReturn = r.FinalEquity - 1
+	r.AnnualReturn = math.Pow(r.FinalEquity, 252/float64(len(r.EquityCurve)-1)) - 1
+	r.Alpha = r.TotalReturn - r.BenchmarkReturn
+	peak, previous, peakDay := 1.0, 1.0, 0
+	var returns []float64
+	for i, point := range r.EquityCurve {
+		if i > 0 {
+			returns = append(returns, point.Equity/previous-1)
+		}
+		previous = point.Equity
+		if point.Equity >= peak {
+			if i-peakDay > r.MaxRecoveryDays {
+				r.MaxRecoveryDays = i - peakDay
+			}
+			peak, peakDay = point.Equity, i
+		}
+		dd := 1 - point.Equity/peak
+		if dd > r.MaxDrawdown {
+			r.MaxDrawdown, r.MaxDrawdownDate = dd, point.Date
+		}
+	}
+	if r.FinalEquity < peak {
+		r.UnderwaterDays = len(r.EquityCurve) - 1 - peakDay
+	}
+	mean := 0.0
+	for _, v := range returns {
+		mean += v / float64(len(returns))
+	}
+	variance, downside := 0.0, 0.0
+	for _, v := range returns {
+		variance += (v - mean) * (v - mean)
+		if v < 0 {
+			downside += v * v
+		}
+	}
+	if len(returns) > 1 && variance > 0 {
+		r.Sharpe = mean / math.Sqrt(variance/float64(len(returns)-1)) * math.Sqrt(252)
+	}
+	if downside > 0 {
+		r.Sortino = mean / math.Sqrt(downside/float64(len(returns))) * math.Sqrt(252)
+	}
+	if r.MaxDrawdown > 0 {
+		r.Calmar = r.AnnualReturn / r.MaxDrawdown
+	}
+	r.Total = len(r.Trades)
+	for i, t := range r.Trades {
+		r.AvgReturn += t.WeightedReturn
+		r.HoldDays += t.HoldDays
+		if t.Win {
+			r.Wins++
+			r.AvgWin += t.WeightedReturn
+		} else {
+			r.Losses++
+			r.AvgLoss += t.WeightedReturn
+		}
+		if i == 0 || t.WeightedReturn > r.MaxReturn {
+			r.MaxReturn = t.WeightedReturn
+		}
+		if i == 0 || t.WeightedReturn < r.MinReturn {
+			r.MinReturn = t.WeightedReturn
+		}
+	}
+	if r.Total > 0 {
+		r.WinRate = float64(r.Wins) / float64(r.Total)
+		r.AvgReturn /= float64(r.Total)
+		r.HoldDays /= r.Total
+		for _, t := range r.Trades {
+			r.StdReturn += (t.WeightedReturn - r.AvgReturn) * (t.WeightedReturn - r.AvgReturn)
+		}
+		r.StdReturn = math.Sqrt(r.StdReturn / float64(r.Total))
+	}
+	if r.Losses > 0 && r.AvgLoss < 0 {
+		r.ProfitFactor = r.AvgWin / -r.AvgLoss
+	}
+	if r.Wins > 0 {
+		r.AvgWin /= float64(r.Wins)
+	}
+	if r.Losses > 0 {
+		r.AvgLoss /= float64(r.Losses)
+	}
+	if r.AvgLoss < 0 {
+		r.WinLossRatio = r.AvgWin / -r.AvgLoss
+	}
+	r.ByReco = bucketize(r.Trades, func(t Trade) string { return t.Recommendation })
+	r.ByRegime = bucketize(r.Trades, func(t Trade) string { return t.RegimeTrend })
+	r.BySector = bucketize(r.Trades, func(t Trade) string { return t.Sector })
+}
+
+// BuildRegimeCompareMarkdown 复用both_p1的整体指标/分桶/交易尾部模板，补充日净值与执行说明。
+func BuildRegimeCompareMarkdown(a, b *Result, candidate string) string {
+	md := BuildP1CompareMarkdown(a, b)
+	start := strings.Index(md, "## 一、整体对比")
+	end := strings.Index(md, "## 七、结论速览")
+	md = md[start:end]
+	md = strings.NewReplacer("P0+P1（v3p1）", candidate, "P0（v3）", a.Policy, "P0+P1", candidate, "P0", a.Policy, "简易 Sharpe", "日收益 Sharpe（无风险利率0）", "平均加权收益", "平均已减仓段收益", "实际建仓数", "已减仓/平仓段数", "样本数", "交易段数").Replace(md)
+	header := fmt.Sprintf("# 宏观风控对照：%s → %s\n\n- 区间：%s ~ %s；%d个真实交易日；单边成本%.4f。\n- 相同62只当前ETF池、相同21日排名、相同T+1开盘买卖、每日收盘净值；仅目标/上限改变时调整。上市前不参与，有成熟期要求，仍存在当前选池的幸存者偏差。\n- 仅验证量化排名+风控层；没有历史新闻、LLM或实时溢价，不能等同完整advice或实盘收益。部分减仓按一段交易计胜率，实际建仓另列。\n\n", a.Policy, candidate, a.StartDate.Format("2006-01-02"), a.EndDate.Format("2006-01-02"), len(a.EquityCurve), a.CostPerSide)
+	extra := fmt.Sprintf("\n## 执行与回撤恢复\n\n| 指标 | %s | %s |\n|---|---:|---:|\n| 实际买入次数（含增仓） | %d | %d |\n| 成交次数（含减仓） | %d | %d |\n| 累计单边换手 | %.2f | %.2f |\n| 空仓交易日 | %d | %d |\n| 最长已恢复回撤（交易日） | %d | %d |\n| 期末未恢复回撤（交易日） | %d | %d |\n", a.Policy, candidate, a.Entries, b.Entries, a.Orders, b.Orders, a.Turnover, b.Turnover, a.CashDays, b.CashDays, a.MaxRecoveryDays, b.MaxRecoveryDays, a.UnderwaterDays, b.UnderwaterDays)
+	extra += fmt.Sprintf("| 无报价未成交日 | %d | %d |\n| 持仓沿用最近估值日 | %d | %d |\n\n停牌/缺失开盘不成交；缺失收盘仅沿用最近可见估值，明细保存在JSON warnings。日K开盘为当日首笔报价，无法识别盘中临停或涨跌停排队，可能高估可执行性。\n", a.DelayedExecutionDays, b.DelayedExecutionDays, a.StaleMarkDays, b.StaleMarkDays)
+	extra += "\n## 分年表现（连续持仓，不在年初重置）\n\n| 年份 | 旧版收益 | 候选收益 | 旧版Sharpe | 候选Sharpe | 旧版回撤 | 候选回撤 |\n|---|---:|---:|---:|---:|---:|---:|\n"
+	years := make([]string, 0, len(a.ByYear))
+	for year := range a.ByYear {
+		years = append(years, year)
+	}
+	sort.Strings(years)
+	for _, year := range years {
+		x, y := a.ByYear[year], b.ByYear[year]
+		extra += fmt.Sprintf("| %s | %+.2f%% | %+.2f%% | %.3f | %.3f | %.2f%% | %.2f%% |\n", year, x.TotalReturn*100, y.TotalReturn*100, x.Sharpe, y.Sharpe, x.MaxDrawdown*100, y.MaxDrawdown*100)
+	}
+	if b.Sharpe <= a.Sharpe || b.MaxDrawdown-a.MaxDrawdown >= .02 {
+		extra += "\n验证闸门：未通过，Sharpe下降或最大回撤恶化达到2个百分点；该候选不应默认启用。\n"
+	} else {
+		extra += "\n验证闸门：本区间未触发Sharpe下降/回撤恶化2个百分点的拒绝条件；仍须观察分段表现，不能保证未来改善。\n"
+	}
+	return header + md + extra
 }
 
 // writeBucketCompareLabeled 与 writeBucketCompare 同语义，但表头使用自定义 label。

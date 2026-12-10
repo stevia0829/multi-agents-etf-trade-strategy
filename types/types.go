@@ -111,6 +111,7 @@ type FinalDecision struct {
 	Recommendation string               `json:"recommendation"`
 	// 基础建议与风险过滤依据由代码统一计算，便于区分标的强弱和是否允许交易。
 	BaseRecommendation string    `json:"base_recommendation,omitempty"`
+	PositionCap        float64   `json:"position_cap"` // 所有精选合计不得超过此策略上限
 	DecisionNotes      []string  `json:"decision_notes,omitempty"`
 	EntryPrice         float64   `json:"entry_price"`
 	StopLoss           float64   `json:"stop_loss"`
@@ -148,6 +149,7 @@ type FinalPick struct {
 	ETFName        string  `json:"etf_name"`
 	Sector         string  `json:"sector"`
 	Recommendation string  `json:"recommendation"`
+	PositionCap    float64 `json:"position_cap"` // 单只资产上限，仍受最终策略总上限约束
 	Conviction     float64 `json:"conviction"`
 	EntryPrice     float64 `json:"entry_price"`
 	StopLoss       float64 `json:"stop_loss"`
@@ -167,8 +169,11 @@ type AgentState struct {
 	Global            *GlobalMarketAnalysis `json:"global,omitempty"`
 	Tech              *TechnicalAnalysis    `json:"tech,omitempty"`
 	Regime            *RegimeAnalysis       `json:"regime,omitempty"`
-	MoneyFlow         *MoneyFlowAnalysis    `json:"money_flow,omitempty"`
-	Final             *FinalDecision        `json:"final,omitempty"`
+	// MarketRegime 保留沪深300环境；Regime 是实际最佳目标适用的风控。
+	MarketRegime     *RegimeAnalysis            `json:"market_regime,omitempty"`
+	CandidateRegimes map[string]*RegimeAnalysis `json:"candidate_regimes,omitempty"`
+	MoneyFlow        *MoneyFlowAnalysis         `json:"money_flow,omitempty"`
+	Final            *FinalDecision             `json:"final,omitempty"`
 	// NewsList 对 Top5 的逐只批量消息面分析。
 	NewsList []NewsAnalysis `json:"news_list,omitempty"`
 	// TechList 对 Top5 的逐只批量技术面分析。
@@ -211,18 +216,23 @@ type HistoryMemo struct {
 	NewsGist      string  `json:"news_gist,omitempty"`      // ≤40字消息面要点
 }
 
-// RegimeAnalysis 由 RegimeAgent 输出，用作 FinalAgent 的"宏观环境硬性过滤"。
-// 当 Trend == "risk_off" 或 Score < 30 时，FinalAgent 应将 recommendation 强制 cap 到 hold/avoid。
+// RegimeAnalysis 由 RegimeAgent 输出，用作 FinalAgent 的资产风险硬性过滤。
 type RegimeAnalysis struct {
-	Benchmark    string  `json:"benchmark"`     // 基准代码（默认 510300 沪深300ETF）
-	Trend        string  `json:"trend"`         // bull / neutral_up / neutral / bear / risk_off
-	Score        float64 `json:"score"`         // 0~100
-	PositionCap  float64 `json:"position_cap"`  // 建议最大仓位 0~1
-	PriceVsMA20  float64 `json:"price_vs_ma20"` // (price-ma20)/ma20，单位为小数，如 0.02 表示 +2%
-	PriceVsMA60  float64 `json:"price_vs_ma60"`
-	PriceVsMA120 float64 `json:"price_vs_ma120"`
-	DrawDown60   float64 `json:"drawdown_60"` // 60 日最大回撤（正数表示回撤幅度）
-	Summary      string  `json:"summary"`
+	Policy            string  `json:"policy,omitempty"`
+	RiskGroup         string  `json:"risk_group,omitempty"`
+	AsOfDate          string  `json:"as_of_date,omitempty"` // 最近已完成日K，不使用盘中K作修复确认
+	BaseTrend         string  `json:"base_trend,omitempty"`
+	CurrentDrawDown60 float64 `json:"current_drawdown_60,omitempty"` // 当前距60日收盘高点的跌幅
+	RecoveryDays      int     `json:"recovery_days,omitempty"`
+	Benchmark         string  `json:"benchmark"`     // 基准代码（默认 510300 沪深300ETF）
+	Trend             string  `json:"trend"`         // bull / neutral_up / neutral / bear / risk_off
+	Score             float64 `json:"score"`         // 0~100
+	PositionCap       float64 `json:"position_cap"`  // 建议最大仓位 0~1
+	PriceVsMA20       float64 `json:"price_vs_ma20"` // (price-ma20)/ma20，单位为小数，如 0.02 表示 +2%
+	PriceVsMA60       float64 `json:"price_vs_ma60"`
+	PriceVsMA120      float64 `json:"price_vs_ma120"`
+	DrawDown60        float64 `json:"drawdown_60"` // 60 日最大回撤（正数表示回撤幅度）
+	Summary           string  `json:"summary"`
 }
 
 // MoneyFlowAnalysis 由 MoneyFlowAgent 输出，反映目标 ETF 的"真实资金行为"。

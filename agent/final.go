@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -53,7 +54,7 @@ const finalSystemPrompt = `你是一名拥有 20 年实战经验的"首席投资
 2) news_list[0..N]：逐只 Top5 的消息面情绪分析（sentiment/score/highlight/summary）— 巴菲特派验证每只 ETF 的基本面
 3) global：海外（美股前夜+日韩盘中）传导 — 索罗斯派 + 达利欧派关注
 4) tech_list[0..N]：逐只 Top5 的技术面研判（趋势/MA/MACD/RSI/支撑压力/建议持有区间）— 利弗莫尔派对每只 ETF 的独立判断
-5) regime：宏观环境过滤（沪深300 趋势/回撤/建议仓位上限）— 达利欧派的硬约束
+5) regime：当前目标适用的风险基准/趋势/仓位上限；market_regime仅是沪深300背景，不能替代目标风控。candidate_regimes是逐只候选的硬约束，所有精选合计不得超过regime.position_cap。弱市黄金/国债及启用 sector_momentum 策略时符合条件的行业ETF，合计上限20%。逐只读取适用的 trend 和 position_cap。
 6) money_flow：资金面（北向、ETF 申赎、主力资金代理估算）— 索罗斯派 + 利弗莫尔派交叉验证
 
 【关键：你现在拥有所有候选 ETF（含持仓）的完整数据】
@@ -209,14 +210,16 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 			"indicators":   target.Indicators,
 		},
 		// Top5 候选清单（用于 LLM 在 picks 中比较 / 选择）
-		"top5":       summarizeTop5(st.Screener.Top5),
-		"news_list":  st.NewsList,
-		"tech_list":  st.TechList,
-		"news":       st.News,
-		"global":     st.Global,
-		"tech":       st.Tech,
-		"regime":     st.Regime,
-		"money_flow": st.MoneyFlow,
+		"top5":              summarizeTop5(st.Screener.Top5),
+		"news_list":         st.NewsList,
+		"tech_list":         st.TechList,
+		"news":              st.News,
+		"global":            st.Global,
+		"tech":              st.Tech,
+		"regime":            st.Regime,
+		"market_regime":     st.MarketRegime,
+		"candidate_regimes": st.CandidateRegimes,
+		"money_flow":        st.MoneyFlow,
 		"weights": map[string]float64{
 			"quant":  weights.Quant,
 			"tech":   weights.Tech,
@@ -317,6 +320,7 @@ func ruleBasedFinal(dec *types.FinalDecision, st *types.AgentState) {
 // RuleBasedDecision 暴露规则版决策，供回测引擎复用（不依赖 LLM）。
 func RuleBasedDecision(dec *types.FinalDecision, st *types.AgentState) {
 	target := st.Screener.Best
+	dec.TargetETF = target
 	applyScoreAndRegime(dec, st)
 	premiumNote := ""
 	if capped, note := CapByPremium(dec.Recommendation, target.ETF.PremiumPct); note != "" {
@@ -393,14 +397,18 @@ func applyScoreAndRegime(dec *types.FinalDecision, st *types.AgentState) {
 	dec.ScoreBreakdown = scoreBreakdown(st)
 	dec.BaseRecommendation = RuleRecommend(dec.OverallScore)
 	dec.Recommendation = CapRecommendation(dec.BaseRecommendation, st.Regime)
+	dec.PositionCap = positionCap(st.Regime)
 	dec.DecisionNotes = nil
 	if st.Regime != nil {
 		switch st.Regime.Trend {
 		case "risk_off":
-			dec.DecisionNotes = append(dec.DecisionNotes, fmt.Sprintf("宏观风险否决：基准 %s 低于120日均线，近60日最大回撤 %.2f%% 达到8%%阈值；最终 avoid，策略仓位上限0%%，暂停新开仓与轮动买入", st.Regime.Benchmark, st.Regime.DrawDown60*100))
+			dec.DecisionNotes = append(dec.DecisionNotes, "资产风险否决："+st.Regime.Summary+" 暂停新开仓与轮动买入。")
 		case "bear":
 			dec.DecisionNotes = append(dec.DecisionNotes, fmt.Sprintf("弱势环境：买入建议最高降为 hold，策略仓位上限 %.0f%%", st.Regime.PositionCap*100))
+		case "recovering", "unknown", RegimeSector:
+			dec.DecisionNotes = append(dec.DecisionNotes, st.Regime.Summary)
 		}
+		dec.DecisionNotes = append(dec.DecisionNotes, "精选标的分别受自身风控约束；所有精选合计不超过策略仓位上限。仓位上限不代表最大亏损保证。")
 	}
 }
 
@@ -985,7 +993,7 @@ func fallbackPicks(st *types.AgentState, dec *types.FinalDecision) []types.Final
 			StopLoss:       dec.StopLoss,
 			TakeProfit:     dec.TakeProfit,
 			Rationale: fmt.Sprintf(
-				"Top1 量化得分 %.1f（%s），%s；综合加权 %.1f → %s。",
+				"主目标量化得分 %.1f（%s），%s；综合加权 %.1f → %s。",
 				best.Score, best.ETF.Sector, best.ActionDesc, dec.OverallScore, dec.Recommendation,
 			),
 		},
@@ -1055,7 +1063,7 @@ func buildAltPick(e types.ScoredETF, n types.NewsAnalysis, t types.TechnicalAnal
 		riskNotes = append(riskNotes, "回撤冷却："+note)
 	}
 	rationale := fmt.Sprintf(
-		"备选标的：板块=%s，量化%.1f（%s），与 Top1 板块分散；",
+		"备选标的：板块=%s，量化%.1f（%s），与主目标板块分散；",
 		e.ETF.Sector, e.Score, e.ActionDesc,
 	)
 	if t.Trend != "" {
@@ -1144,10 +1152,12 @@ func sanitizePicks(picks []types.FinalPick, st *types.AgentState, dec *types.Fin
 				p.Rationale = appendPickRiskNote(p.Rationale, "盈亏比提示："+note)
 			}
 		}
-		// 备选也必须服从同一宏观否决和最终观察状态。
-		if capped := CapRecommendation(p.Recommendation, st.Regime); capped != p.Recommendation {
+		// 备选使用各自的基准；不能借主目标的良好趋势绕过风险。
+		risk := RegimeForCode(st, p.ETFCode)
+		p.PositionCap = math.Min(positionCap(risk), dec.PositionCap)
+		if capped := CapRecommendation(p.Recommendation, risk); capped != p.Recommendation {
 			p.Recommendation = capped
-			p.Rationale = appendPickRiskNote(p.Rationale, "服从宏观风险限制")
+			p.Rationale = appendPickRiskNote(p.Rationale, "服从该资产的风险限制")
 		}
 		if dec.Recommendation == "hold" && (p.Recommendation == "buy" || p.Recommendation == "strong_buy") {
 			p.Recommendation = "hold"

@@ -84,10 +84,18 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 		return nil, fmt.Errorf("no qualified ETF found")
 	}
 	state.Screener = scr
+	// 在新闻、技术和资金主路径锁定目标前完成风控筛选，避免分析对象错位。
+	p.Regime.AsOf = p.Screener.AsOf
+	state.MarketRegime, state.CandidateRegimes = p.Regime.RunForCandidates(ctx, scr.Top5)
+	if p.Regime.Policy != agent.RegimeLegacy {
+		agent.SelectRiskEligible(scr, state.CandidateRegimes, p.Screener.TopN)
+	}
+	state.Regime = agent.RegimeForCode(state, scr.Best.ETF.Code)
 	target := scr.Best
 	p.Logger.Printf("[pipeline] step1 done. best=%s(%s) score=%.2f", target.ETF.Name, target.ETF.Code, target.Score)
 
-	p.Logger.Println("[pipeline] step2: fan-out — news/top5-news / global / tech/top5-tech / regime / moneyflow…")
+	p.Logger.Printf("[regime] policy=%s target=%s benchmark=%s trend=%s cap=%.0f%%", p.Regime.Policy, target.ETF.Code, state.Regime.Benchmark, state.Regime.Trend, state.Regime.PositionCap*100)
+	p.Logger.Println("[pipeline] step2: fan-out — news/top5-news / global / tech/top5-tech / moneyflow…")
 
 	// fan-out 中的 fan-out：对 Top5 每支 ETF 都抓新闻和技术面，
 	// 填充 NewsList / TechList 供 FinalAgent 做跨标比较和 HoldReviews。
@@ -119,7 +127,10 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 		// Top5 其余（index 1..）的新闻：扇出并发
 		if len(top5) > 1 {
 			var wgNews sync.WaitGroup
-			for i := 1; i < len(top5); i++ {
+			for i := 0; i < len(top5); i++ {
+				if top5[i].ETF.Code == target.ETF.Code {
+					continue
+				}
 				wgNews.Add(1)
 				go func(etf types.ScoredETF) {
 					defer wgNews.Done()
@@ -176,7 +187,10 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 
 		if len(top5) > 1 {
 			var wgTech sync.WaitGroup
-			for i := 1; i < len(top5); i++ {
+			for i := 0; i < len(top5); i++ {
+				if top5[i].ETF.Code == target.ETF.Code {
+					continue
+				}
 				wgTech.Add(1)
 				go func(etf types.ScoredETF) {
 					defer wgTech.Done()
@@ -195,18 +209,6 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 			}
 			wgTech.Wait()
 		}
-	}()
-
-	// regime
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		p.Regime.AsOf = p.Screener.AsOf
-		r, e := p.Regime.Run(ctx)
-		if e != nil {
-			p.Logger.Printf("[regime] error: %v", e)
-		}
-		state.Regime = r
 	}()
 
 	// moneyflow

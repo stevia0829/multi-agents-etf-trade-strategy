@@ -257,10 +257,14 @@ func BuildHoldAdvice(currentHold string, top []types.ScoredETF, final ...*types.
 	if currentHold == "" || len(top) == 0 {
 		return nil
 	}
+	best := top[0]
+	if len(final) > 0 && final[0] != nil && final[0].TargetETF.ETF.Code != "" {
+		best = final[0].TargetETF
+	}
 	advice := &types.HoldAdvice{
 		CurrentHold: currentHold,
-		BestCode:    top[0].ETF.Code,
-		BestName:    top[0].ETF.Name,
+		BestCode:    best.ETF.Code,
+		BestName:    best.ETF.Name,
 	}
 	for i, e := range top {
 		if e.ETF.Code == currentHold {
@@ -273,7 +277,7 @@ func BuildHoldAdvice(currentHold string, top []types.ScoredETF, final ...*types.
 			break
 		}
 	}
-	advice.Suggestion = composeHoldSuggestion(advice, top[0])
+	advice.Suggestion = composeHoldSuggestion(advice, best)
 	if len(final) > 0 {
 		*advice = GuardHoldAdvice(*advice, final[0])
 	}
@@ -309,6 +313,10 @@ func GuardHoldAdvice(a types.HoldAdvice, final *types.FinalDecision) types.HoldA
 		return a
 	}
 	switch final.Recommendation {
+	case "buy", "strong_buy":
+		if final.PositionCap > 0 && final.PositionCap < 1 && a.HitTop && a.Action == string(ActionStrongBuy) {
+			a.Suggestion = fmt.Sprintf("当前持仓命中第%d名，动量加速，可继续持有。加仓须由该标的自身风控和最终精选确认，全部精选合计上限%.0f%%。", a.Rank, final.PositionCap*100)
+		}
 	case "avoid":
 		a.Suggestion = "最终风险过滤为 avoid：暂停新开仓和轮动买入。当前持仓需结合自身趋势、数据完整性及仓位规则复核，不能仅凭未进Top5决定卖出。"
 	case "hold":
