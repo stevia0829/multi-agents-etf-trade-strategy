@@ -156,6 +156,15 @@ type RotationParams struct {
 	MustIncludeCodes []string
 }
 
+// setMomentumStyle 仅切换今昨两次评分的回看窗口。弱市领涨轮换时兼顾短中期趋势，
+// 震荡反弹时可能滞后。切回单周期时清除上次排名使用的窗口。
+func (p *RotationParams) setMomentumStyle(style string) {
+	p.MultiWindowWindows = nil
+	if style == "multi" {
+		p.MultiWindowWindows = []int{10, 21, 40}
+	}
+}
+
 func DefaultRotationParams() RotationParams {
 	return RotationParams{
 		MDays:                    21,

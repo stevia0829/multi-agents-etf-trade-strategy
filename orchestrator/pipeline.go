@@ -16,14 +16,15 @@ import (
 )
 
 type Pipeline struct {
-	Screener  *agent.ScreenerAgent
-	News      *agent.NewsAgent
-	Global    *agent.GlobalMarketAgent
-	Tech      *agent.TechnicalAgent
-	Regime    *agent.RegimeAgent
-	MoneyFlow *agent.MoneyFlowAgent
-	Final     *agent.FinalAgent
-	Logger    *log.Logger
+	MomentumRule string
+	Screener     *agent.ScreenerAgent
+	News         *agent.NewsAgent
+	Global       *agent.GlobalMarketAgent
+	Tech         *agent.TechnicalAgent
+	Regime       *agent.RegimeAgent
+	MoneyFlow    *agent.MoneyFlowAgent
+	Final        *agent.FinalAgent
+	Logger       *log.Logger
 	// CurrentHolds 是用户通过 --current-hold 传入的当前持仓代码列表（支持多个），仅用于本次 advice 决策。
 	// 仅本次会话使用，系统不做任何本地持久化。
 	CurrentHolds []string
@@ -44,14 +45,15 @@ func NewPipelineWithDataSource(cfg *config.Config, ds datasource.ETFDataSource) 
 	}
 
 	return &Pipeline{
-		Screener:  agent.NewScreenerAgent(ds),
-		News:      agent.NewNewsAgent(client),
-		Global:    agent.NewGlobalMarketAgent(client),
-		Tech:      agent.NewTechnicalAgent(client),
-		Regime:    agent.NewRegimeAgent(ds),
-		MoneyFlow: agent.NewMoneyFlowAgent(ds),
-		Final:     agent.NewFinalAgent(client),
-		Logger:    log.Default(),
+		MomentumRule: "weak-ma20",
+		Screener:     agent.NewScreenerAgent(ds),
+		News:         agent.NewNewsAgent(client),
+		Global:       agent.NewGlobalMarketAgent(client),
+		Tech:         agent.NewTechnicalAgent(client),
+		Regime:       agent.NewRegimeAgent(ds),
+		MoneyFlow:    agent.NewMoneyFlowAgent(ds),
+		Final:        agent.NewFinalAgent(client),
+		Logger:       log.Default(),
 	}, nil
 }
 
@@ -76,7 +78,9 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 
 	p.Logger.Println("[pipeline] step1: screener running…")
 	p.Screener.CurrentHolds = holds
-	scr, err := p.Screener.Run(ctx)
+	p.Regime.AsOf = p.Screener.AsOf
+	state.MarketRegime = p.Regime.MarketForScreening(ctx)
+	scr, err := p.Screener.RunWithMomentumRule(ctx, p.MomentumRule, state.MarketRegime)
 	if err != nil {
 		return nil, fmt.Errorf("screener: %w", err)
 	}
@@ -85,8 +89,7 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 	}
 	state.Screener = scr
 	// 在新闻、技术和资金主路径锁定目标前完成风控筛选，避免分析对象错位。
-	p.Regime.AsOf = p.Screener.AsOf
-	state.MarketRegime, state.CandidateRegimes = p.Regime.RunForCandidates(ctx, scr.Top5)
+	state.CandidateRegimes = p.Regime.CandidateRisks(ctx, state.MarketRegime, scr.Top5)
 	if p.Regime.Policy != agent.RegimeLegacy {
 		agent.SelectRiskEligible(scr, state.CandidateRegimes, p.Screener.TopN)
 	}

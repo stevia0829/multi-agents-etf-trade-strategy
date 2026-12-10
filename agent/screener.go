@@ -46,6 +46,37 @@ func NewScreenerAgent(ds datasource.ETFDataSource) *ScreenerAgent {
 	}
 }
 
+// RunWithMomentumRule 只选择本次排名的动量窗口，后续筛选和综合决策复用原流程。
+func (a *ScreenerAgent) RunWithMomentumRule(ctx context.Context, rule string, market *types.RegimeAnalysis) (*types.ScreenerResult, error) {
+	style, err := MomentumStyle(rule, market)
+	unknown := market == nil || market.Trend == "" || market.Trend == "unknown"
+	if err != nil {
+		if !unknown || (rule != "weak-ma20" && rule != "weak" && rule != "single" && rule != "multi") {
+			return nil, err
+		}
+		style = "single"
+		if rule == "multi" {
+			style = "multi"
+		}
+	}
+	a.Rotation.Params.setMomentumStyle(style)
+	scr, err := a.Run(ctx)
+	if err != nil {
+		return nil, err
+	}
+	window := "21 日动量"
+	if style == "multi" {
+		window = "10/21/40 日动量按拟合优度加权"
+	}
+	scr.MomentumBasis = rule + " · " + window
+	if unknown {
+		scr.MomentumBasis += "（大盘数据缺失，仅供观察）"
+	} else {
+		scr.MomentumBasis += fmt.Sprintf("（沪深300 %s，%s，距20日均线 %+.2f%%）", market.AsOfDate, market.Trend, market.PriceVsMA20*100)
+	}
+	return scr, nil
+}
+
 // Run 工作流：
 //  1. 通过 RotationAgent 跑策略 3 评分（含日间动量阈值过滤）
 //  2. 为每个候选拉取 60 日 K 线 → 计算 MA/RSI/MACD/动量/量比/波动率
@@ -119,7 +150,7 @@ func (a *ScreenerAgent) Run(ctx context.Context) (*types.ScreenerResult, error) 
 			ETF:           etf,
 			Score:         normalized,
 			Indicators:    ind,
-			Reason:        buildRotationReason(c, action),
+			Reason:        buildRotationReason(c, action, len(a.Rotation.Params.MultiWindowWindows) > 0),
 			Action:        string(action),
 			ActionDesc:    action.Label(),
 			IsCurrentHold: isInSet(holdSet, c.ETF.Code),
@@ -332,7 +363,10 @@ func sortScoredDesc(in []types.ScoredETF) {
 	})
 }
 
-func buildRotationReason(c RotationCandidate, action RotationAction) string {
+func buildRotationReason(c RotationCandidate, action RotationAction, multi bool) string {
+	if multi {
+		return fmt.Sprintf("多周期动量得分 %.3f（各窗口动量按 R² 加权） · %s · 动作=%s", c.Score, c.BuildReason(), action.Label())
+	}
 	return fmt.Sprintf("策略3 score=%.3f (年化%.2f%% × R²%.2f) · %s · 动作=%s",
 		c.Score, c.Annualized*100, c.R2, c.BuildReason(), action)
 }

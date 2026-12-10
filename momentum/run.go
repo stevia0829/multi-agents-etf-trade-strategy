@@ -29,7 +29,7 @@ func Run() {
 		currentHold  = flag.String("current-hold", "", "可选：当前持仓 ETF 代码（支持多个，逗号分隔，如 159915,512660），用于在报告中给出持仓对照与 FinalAgent 持仓评审；留空则跳过该章节，系统不做任何本地持久化")
 		holdFile     = flag.String("hold-file", "holding.json", "持仓文件路径（由 claw/微信桥维护）。intraday 模式下优先于 --current-hold 读取；格式 {\"holds\":[\"159915\",...]} 或裸数组 [\"...\"]；文件不存在则回退到 --current-hold")
 		mode         = flag.String("mode", "advice", "运行模式：advice（默认） / close-preview（尾盘实时决策） / backtest / intraday / style-preview（实时量化风格信号）")
-		styleRule    = flag.String("style-rule", "weak", "style-preview 风格规则：weak / weak-ma20 / single / multi")
+		styleRule    = flag.String("style-rule", "", "动量评分规则：weak-ma20 / weak / single / multi。综合日报默认 weak-ma20，style-preview 默认 weak")
 		regimePolicy = flag.String("regime-policy", agent.DefaultRegimePolicy, "advice风控：asset_defensive（默认，弱市黄金/国债20%旁路） / legacy（原保护） / sector_momentum（弱市板块限仓实验） / asset_v2、asset_recovery（实验）")
 		btStart      = flag.String("bt-start", "", "backtest 起始日 (YYYY-MM-DD)")
 		btEnd        = flag.String("bt-end", "", "backtest 结束日 (YYYY-MM-DD)，默认 --date 或今天")
@@ -67,6 +67,9 @@ func Run() {
 		}
 		ctx, cancel := pipelineContext(now, *mode)
 		defer cancel()
+		if *styleRule == "" {
+			*styleRule = "weak"
+		}
 		signal, missing, err := runStylePreview(ctx, *styleRule, held, now)
 		if len(missing) > 0 {
 			fmt.Printf("当日无有效报价，未参与当天排名：%s\n", strings.Join(missing, ","))
@@ -197,6 +200,9 @@ func Run() {
 	}
 	pipe.Screener.AsOf = asOf
 	pipe.Regime.Policy = *regimePolicy
+	if *styleRule != "" {
+		pipe.MomentumRule = *styleRule
+	}
 	holds := parseCurrentHolds(*currentHold)
 	pipe.CurrentHolds = holds
 
@@ -229,6 +235,7 @@ func Run() {
 	}
 
 	fmt.Println()
+	fmt.Println("动量评分依据：", state.Screener.MomentumBasis)
 	fmt.Println("--- Top5 候选 ---")
 	for i, e := range state.Screener.Top5 {
 		tag := ""

@@ -50,9 +50,10 @@ type ScoredETF struct {
 }
 
 type ScreenerResult struct {
-	Top5     []ScoredETF `json:"top5"`
-	Best     ScoredETF   `json:"best"`
-	AsOfDate time.Time   `json:"as_of_date"`
+	MomentumBasis string      `json:"momentum_basis,omitempty"`
+	Top5          []ScoredETF `json:"top5"`
+	Best          ScoredETF   `json:"best"`
+	AsOfDate      time.Time   `json:"as_of_date"`
 }
 
 type NewsAnalysis struct {

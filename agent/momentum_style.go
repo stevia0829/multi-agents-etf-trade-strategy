@@ -68,14 +68,12 @@ func rankStyle(ctx context.Context, ds datasource.ETFDataSource, asOf time.Time,
 	s := NewScreenerAgent(ds)
 	s.AsOf = asOf
 	s.Rotation.Params.MinHistoryBars = 60
-	if style == "multi" {
-		s.Rotation.Params.MultiWindowWindows = []int{10, 21, 40}
-	}
+	s.Rotation.Params.setMomentumStyle(style)
 	scr, err := s.Run(ctx)
 	if err != nil {
 		return styleRanking{}, err
 	}
-	risks := regime.candidateRisks(ctx, market, scr.Top5)
+	risks := regime.CandidateRisks(ctx, market, scr.Top5)
 	SelectRiskEligible(scr, risks, s.TopN)
 	return styleRanking{scr, risks}, nil
 }

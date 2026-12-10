@@ -69,14 +69,21 @@ func RegimeBenchmark(etf types.ETF) (benchmark, group string) {
 // RunForCandidates 对同一风险基准只取一次数据；代理须与沪深300最近完成交易日一致。
 // 出错时显式 unknown，避免 nil 风控使买入意外放行。
 func (a *RegimeAgent) RunForCandidates(ctx context.Context, top []types.ScoredETF) (*types.RegimeAnalysis, map[string]*types.RegimeAnalysis) {
-	market, err := a.Run(ctx)
-	if err != nil {
-		market = unknownRegime(a.Benchmark, "A股", a.Policy, err.Error())
-	}
-	return market, a.candidateRisks(ctx, market, top)
+	market := a.MarketForScreening(ctx)
+	return market, a.CandidateRisks(ctx, market, top)
 }
 
-func (a *RegimeAgent) candidateRisks(ctx context.Context, market *types.RegimeAnalysis, top []types.ScoredETF) map[string]*types.RegimeAnalysis {
+// MarketForScreening 让动量排名与标的风控共用同一份已完成的大盘日线。
+func (a *RegimeAgent) MarketForScreening(ctx context.Context) *types.RegimeAnalysis {
+	market, err := a.Run(ctx)
+	if err != nil {
+		return unknownRegime(a.Benchmark, "A股", a.Policy, err.Error())
+	}
+	return market
+}
+
+// CandidateRisks 复用本轮的大盘状态，为排名中的每只 ETF 匹配原有资产风控。
+func (a *RegimeAgent) CandidateRisks(ctx context.Context, market *types.RegimeAnalysis, top []types.ScoredETF) map[string]*types.RegimeAnalysis {
 	cache := map[string]*types.RegimeAnalysis{a.Benchmark: market}
 	byCode := make(map[string]*types.RegimeAnalysis, len(top))
 	for rank, e := range top {
@@ -193,9 +200,9 @@ func SectorMomentumStatus(e types.ScoredETF) (bool, string) {
 	case ma20 <= ma60:
 		return false, values + "；等待20日线上穿60日线"
 	case e.Action != string(ActionBuy) && e.Action != string(ActionStrongBuy):
-		return false, values + "；等待21日动量恢复买入信号"
+		return false, values + "；等待动量评分恢复买入信号"
 	default:
-		return true, values + "；趋势与21日动量均已确认"
+		return true, values + "；趋势与动量评分均已确认"
 	}
 }
 

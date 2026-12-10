@@ -64,6 +64,9 @@ func BuildMarkdown(s *types.AgentState, now time.Time) string {
 	if s.Screener != nil && !s.Screener.AsOfDate.IsZero() {
 		b.WriteString(fmt.Sprintf("- 行情基准日: `%s`\n", s.Screener.AsOfDate.Format("2006-01-02")))
 	}
+	if s.Screener != nil && s.Screener.MomentumBasis != "" {
+		fmt.Fprintf(&b, "- 动量评分依据：%s\n", s.Screener.MomentumBasis)
+	}
 	if s.Final != nil {
 		b.WriteString(fmt.Sprintf("- 综合评分: **%.2f**  ·  建议: **`%s`**\n",
 			s.Final.OverallScore, s.Final.Recommendation))

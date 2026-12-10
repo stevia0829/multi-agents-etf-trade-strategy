@@ -2,7 +2,7 @@
 
 | 策略模块 | 决策依据 | 运行与产物 |
 |---|---|---|
-| [ETF 动量轮动](momentum/README.md) | 按 21 日动量筛选 ETF，结合市场风控确定候选、动作与仓位上限 | 从仓库根目录运行 `go run .` 生成盘前报告，或运行 `go run . --mode close-preview` 生成尾盘报告。默认输出到 `report/` |
+| [ETF 动量轮动](momentum/README.md) | 随沪深300状态切换动量评分，筛出 ETF 后结合消息面、技术面、资金面和风控生成综合建议 | 从仓库根目录运行 `go run .` 生成盘前报告，或运行 `go run . --mode close-preview` 生成尾盘报告。默认输出到 `report/` |
 | [4% 定投](dca/README.md) | 根据估值分位及收盘价，对照分档买入计划 | [计划](dca/plan.json)、[快照索引](dca/index.csv)和[交易日日报](dca/reports/)均在 `dca/`。现有服务器任务在交易日 15:20 更新 |
 
 动量模块的命令分发位于 [momentum/run.go](momentum/run.go)，Go 包和辅助命令沿用仓库根目录的 [go.mod](go.mod)。定投模块的生成程序由服务器托管。修改定投金额、基准价或已建档数时，更新 `dca/plan.json`。
@@ -18,7 +18,9 @@ go build -trimpath -o bin/etf-strategy .
 ./bin/etf-strategy --help
 ```
 
-自行选择运行时刻。若按尾盘策略执行，可在交易日北京时间 14:55 运行下面的命令。预览使用运行当时的报价；休市后报价过期时，程序会提示信号不可用。若已有一只 ETF 持仓，追加 `--current-hold 六位代码`。已有定时任务时，将其命令指向构建好的二进制，并确认调度器自身使用上海时区。
+在交易日 14:55 生成综合日报，运行 `TZ=Asia/Shanghai ./bin/etf-strategy --mode close-preview`。默认评分规则为 `weak-ma20`，盘前 `advice` 共用此规则。追加 `--style-rule single` 可恢复固定 21 日评分。
+
+若要单独查看纯量化信号，可自行选择运行时刻。若按尾盘策略执行，可在交易日北京时间 14:55 运行下面的命令。预览使用运行当时的报价；休市后报价过期时，程序会提示信号不可用。若已有一只 ETF 持仓，追加 `--current-hold 六位代码`。已有定时任务时，将其命令指向构建好的二进制，并确认调度器自身使用上海时区。
 
 ```sh
 TZ=Asia/Shanghai ./bin/etf-strategy --mode style-preview --style-rule weak-ma20 --report-dir report

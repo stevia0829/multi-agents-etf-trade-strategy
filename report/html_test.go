@@ -93,7 +93,7 @@ func TestSectorWatchVisibleDuringAvoid(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, page := range []string{html, BuildMarkdown(st, time.Now())} {
-		for _, want := range []string{"板块动量观察", "第2名 · 消费 · 酒ETF（512690）", "趋势与21日动量均已确认", "暂停新"} {
+		for _, want := range []string{"板块动量观察", "第2名 · 消费 · 酒ETF（512690）", "趋势与动量评分均已确认", "暂停新"} {
 			if !strings.Contains(page, want) {
 				t.Errorf("missing %q", want)
 			}

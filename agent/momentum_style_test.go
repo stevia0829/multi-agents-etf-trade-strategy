@@ -1,9 +1,13 @@
 package agent
 
 import (
+	"context"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/multi-agents-etf-trade-strategy/indicator"
 	"github.com/multi-agents-etf-trade-strategy/types"
 )
 
@@ -50,5 +54,41 @@ func TestStyleEntryConfirmationAndRetention(t *testing.T) {
 	s.decide(r, "")
 	if s.Target != "" {
 		t.Fatal("down day allowed a new entry")
+	}
+}
+
+// 同一筛选器反复运行，验证 T 和 T-1 同时切换，并在大盘恢复时回到原评分。
+func TestDailyScreenerUsesMarketWindowForBothScores(t *testing.T) {
+	prices := make([]float64, 65)
+	for i := range prices {
+		prices[i] = 1 + .001*float64(i) + .006*math.Sin(float64(i)/5)
+	}
+	bars := regimeBars(prices)
+	s := NewScreenerAgent(regimeTestSource{"512480": bars})
+	for _, tc := range []struct {
+		trend string
+		vs    float64
+		multi bool
+	}{
+		{"bull", .02, false}, {"neutral", -.01, true}, {"bear", .01, true},
+		{"neutral", .01, false}, {"unknown", 0, false},
+	} {
+		scr, err := s.RunWithMomentumRule(context.Background(), "weak-ma20", &types.RegimeAnalysis{Trend: tc.trend, PriceVsMA20: tc.vs})
+		if err != nil || len(scr.Top5) != 1 {
+			t.Fatalf("%+v: result=%+v error=%v", tc, scr, err)
+		}
+		for offset, key := range []string{"Strategy3Score", "PrevStrategy3Score"} {
+			input := bars[:len(bars)-offset]
+			want, _, _ := indicator.MomentumScore(input, 21)
+			if tc.multi {
+				want, _, _ = indicator.MultiWindowMomentumScore(input, []int{10, 21, 40})
+			}
+			if got := scr.Best.Indicators[key]; math.Abs(got-want) > 1e-10 {
+				t.Errorf("%+v: %s=%f, want %f", tc, key, got, want)
+			}
+		}
+		if strings.Contains(scr.MomentumBasis, "10/21/40") != tc.multi {
+			t.Errorf("排名说明与实际窗口不一致: %s", scr.MomentumBasis)
+		}
 	}
 }
