@@ -65,7 +65,7 @@ func Run() {
 		if len(holds) == 1 {
 			held = holds[0]
 		}
-		ctx, cancel := pipelineContext(now, *mode)
+		ctx, cancel := pipelineContext(now)
 		defer cancel()
 		if *styleRule == "" {
 			*styleRule = "weak"
@@ -129,12 +129,6 @@ func Run() {
 		os.Exit(2)
 	}
 	now := time.Now()
-	if closePreview {
-		if err := validateClosePreviewTime(now); err != nil {
-			fmt.Println(err)
-			os.Exit(2)
-		}
-	}
 
 	asOf := time.Time{}
 	if *dateFlag != "" {
@@ -179,7 +173,7 @@ func Run() {
 	}
 	fmt.Println("时间:", now.Format("2006-01-02 15:04:05"))
 
-	ctx, cancel := pipelineContext(now, *mode)
+	ctx, cancel := pipelineContext(now)
 	defer cancel()
 
 	var pipe *orchestrator.Pipeline
@@ -189,7 +183,11 @@ func Run() {
 		baseDS := datasource.NewEastMoneyDataSource()
 		closeDS, err = datasource.NewClosePreviewDataSource(baseDS)
 		if err == nil {
-			pipe, err = orchestrator.NewPipelineWithDataSource(cfg, closeDS)
+			snap, missing := loadStyleSnapshot(ctx, closeDS, *regimePolicy)
+			if len(missing) > 0 {
+				fmt.Println("当日无有效快照：", strings.Join(missing, ","))
+			}
+			pipe, err = orchestrator.NewPipelineWithDataSource(cfg, dailyCloseSnapshot{snap, closeDS})
 		}
 	} else {
 		pipe, err = orchestrator.NewPipeline(cfg)
@@ -228,6 +226,9 @@ func Run() {
 	}
 	if state.Screener != nil && len(holds) > 0 {
 		state.HoldAdvices = agent.BuildHoldAdvices(holds, state.Screener.Top5, state.Final)
+		for i, a := range state.HoldAdvices {
+			state.HoldAdvices[i] = agent.GuardHoldAdvice(a, state.Final, state.Quant)
+		}
 		if len(state.HoldAdvices) > 0 {
 			first := state.HoldAdvices[0]
 			state.HoldAdvice = &first
@@ -247,7 +248,7 @@ func Run() {
 	}
 
 	fmt.Println()
-	fmt.Println("--- 最佳目标 ---")
+	fmt.Println("--- 主分析标的 ---")
 	best := state.Screener.Best
 	fmt.Printf("%s(%s) 板块=%s 价格=%.3f 综合分=%.2f 动作=%s\n",
 		best.ETF.Name, best.ETF.Code, best.ETF.Sector, best.ETF.Price, best.Score, best.ActionDesc)
@@ -283,7 +284,9 @@ func Run() {
 	if state.Final != nil {
 		fmt.Printf("综合评分: %.2f\n", state.Final.OverallScore)
 		fmt.Printf("建议: %s\n", state.Final.Recommendation)
-		fmt.Printf("入场: %.3f  止损: %.3f  止盈: %.3f\n", state.Final.EntryPrice, state.Final.StopLoss, state.Final.TakeProfit)
+		if state.Final.EntryPrice > 0 {
+			fmt.Printf("入场: %.3f  止损: %.3f  止盈: %.3f\n", state.Final.EntryPrice, state.Final.StopLoss, state.Final.TakeProfit)
+		}
 		fmt.Println("理由:", state.Final.Reasoning)
 		if len(state.Final.HoldReviews) > 0 {
 			fmt.Println()
@@ -311,24 +314,8 @@ func Run() {
 	}
 }
 
-func validateClosePreviewTime(now time.Time) error {
-	start := time.Date(now.Year(), now.Month(), now.Day(), 14, 45, 0, 0, now.Location())
-	end := time.Date(now.Year(), now.Month(), now.Day(), 14, 56, 59, 0, now.Location())
-	if now.Before(start) || now.After(end) {
-		return fmt.Errorf("close-preview 仅允许在交易日 14:45:00-14:56:59 运行，当前时间 %s", now.Format("15:04:05"))
-	}
-	return nil
-}
-
-func pipelineContext(now time.Time, mode string) (context.Context, context.CancelFunc) {
-	deadline := now.Add(5 * time.Minute)
-	if mode == "close-preview" {
-		marketDeadline := time.Date(now.Year(), now.Month(), now.Day(), 14, 56, 30, 0, now.Location())
-		if marketDeadline.Before(deadline) {
-			deadline = marketDeadline
-		}
-	}
-	return context.WithDeadline(context.Background(), deadline)
+func pipelineContext(now time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.Background(), now.Add(5*time.Minute))
 }
 
 func printJSON(label string, v interface{}) {
@@ -434,6 +421,7 @@ func runIntraday(currentHoldRaw, holdFile string, skipReport bool, reportDir str
 		CurrentHolds:  holds,
 		HoldCosts:     holdCosts,
 		FinalDecision: state.Final,
+		Quant:         state.Quant,
 		Top5:          state.Screener.Top5,
 		PreOpen:       preOpen,
 		PrevIntradays: prevIntradays,

@@ -44,14 +44,14 @@ func TestStyleEntryConfirmationAndRetention(t *testing.T) {
 		{"B", "", "B", .2}, {"A", "", "", 0}, {"A", "A", "A", 1}, {"", "B", "B", .2},
 	} {
 		s := StyleSignal{SignalDate: "2026-07-02", PreviousLeader: tc.previous}
-		s.decide(r, tc.holding)
+		decideStyle(&s, r, tc.holding)
 		if s.Target != tc.target || s.Cap != tc.cap {
 			t.Fatalf("%+v: %+v", tc, s)
 		}
 	}
 	leader.ETF.History[1].Close = .99
 	s := StyleSignal{SignalDate: "2026-07-02", PreviousLeader: "B"}
-	s.decide(r, "")
+	decideStyle(&s, r, "")
 	if s.Target != "" {
 		t.Fatal("down day allowed a new entry")
 	}

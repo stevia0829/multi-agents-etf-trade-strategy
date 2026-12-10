@@ -255,6 +255,16 @@ func (a *IntradayWatchAgent) snapshot(
 
 	// 判定
 	a.judge(&s)
+	if q := a.Conf.Quant; q != nil {
+		f := a.Conf.FinalDecision
+		allowed := q.AllowsBuy(code) && f != nil && (f.Recommendation == "buy" || f.Recommendation == "strong_buy") && f.PositionCap > 0
+		s.IsTopPick = s.IsTopPick && allowed
+		if !allowed && (!s.IsHold || s.Signal == "add") {
+			s.Signal, s.SignalCn, s.Priority = "wait", "仅观察", "info"
+			s.Rationale = "本次综合报告未放行该标的新增仓位。" + q.Reason
+			s.EntryPrice, s.DistToEntry = 0, 0
+		}
+	}
 	// 有上次盯盘价时，把 Δ + 跨刷新趋势追加进 rationale（不改信号，只增语境）
 	if s.PrevPrice > 0 {
 		extra := fmt.Sprintf("距上次盯盘 %+.2f%%", s.PriceDelta*100)

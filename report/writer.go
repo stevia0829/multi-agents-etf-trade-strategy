@@ -67,6 +67,9 @@ func BuildMarkdown(s *types.AgentState, now time.Time) string {
 	if s.Screener != nil && s.Screener.MomentumBasis != "" {
 		fmt.Fprintf(&b, "- 动量评分依据：%s\n", s.Screener.MomentumBasis)
 	}
+	if q := s.Quant; q != nil {
+		fmt.Fprintf(&b, "- 量化信号日 %s，前日首选 %q，本日首选 %q。%s。\n", q.SignalDate, q.PreviousLeader, q.Leader, q.Reason)
+	}
 	if s.Final != nil {
 		b.WriteString(fmt.Sprintf("- 综合评分: **%.2f**  ·  建议: **`%s`**\n",
 			s.Final.OverallScore, s.Final.Recommendation))
@@ -75,7 +78,7 @@ func BuildMarkdown(s *types.AgentState, now time.Time) string {
 		if !s.MarketDataTime.IsZero() {
 			b.WriteString(fmt.Sprintf("- 实时行情最早时间: `%s`\n", s.MarketDataTime.Format("2006-01-02 15:04:05")))
 		}
-		b.WriteString("- 执行口径: **使用本次尾盘快照，建议在 14:56 前完成当日操作**\n")
+		b.WriteString("- 执行口径: **使用本次运行时的有效报价**\n")
 		b.WriteString("- 数据状态: **当天日 K 尚未收盘，实时价已覆盖临时 Close；成交量因未完成按中性处理**\n")
 	}
 	b.WriteString("\n---\n\n")
@@ -127,11 +130,15 @@ func sectorWatch(sc *types.ScreenerResult) []string {
 }
 
 func writeTargetSummary(b *strings.Builder, s *types.AgentState) {
-	if s.Screener == nil {
+	if s.Screener == nil || len(s.Screener.Top5) == 0 {
 		return
 	}
 	best := s.Screener.Best
-	b.WriteString("## 一、目标 ETF\n\n")
+	if s.Quant != nil {
+		b.WriteString("## 一、主分析标的\n\n")
+	} else {
+		b.WriteString("## 一、目标 ETF\n\n")
+	}
 	hasIOPV := best.ETF.IOPV > 0
 	if hasIOPV {
 		b.WriteString("| 名称 | 代码 | 板块 | 现价 | IOPV | 溢价率 | 量化分 |\n|---|---|---|---|---|---|---|\n")
@@ -362,18 +369,22 @@ func writeFinal(b *strings.Builder, f *types.FinalDecision) {
 	if f.Recommendation == "avoid" {
 		b.WriteString("> 当前暂停新开仓与轮动买入；以下价位仅为研究参考，不是有效买入计划。\n\n")
 	}
-	b.WriteString(fmt.Sprintf("> 🟢 **入场价** `%.3f`\n", f.EntryPrice))
-	b.WriteString(fmt.Sprintf("> 🛑 **止损价** `%.3f`　—— 跌破即平仓，止损不可下移\n", f.StopLoss))
-	b.WriteString(fmt.Sprintf("> 🎯 **止盈价** `%.3f`　—— 到位分批止盈\n", f.TakeProfit))
 	if f.EntryPrice > 0 {
-		risk := f.EntryPrice - f.StopLoss
-		if risk <= 0 {
-			risk = 1e-6
+		b.WriteString(fmt.Sprintf("> 🟢 **入场价** `%.3f`\n", f.EntryPrice))
+		b.WriteString(fmt.Sprintf("> 🛑 **止损价** `%.3f`　—— 跌破即平仓，止损不可下移\n", f.StopLoss))
+		b.WriteString(fmt.Sprintf("> 🎯 **止盈价** `%.3f`　—— 到位分批止盈\n", f.TakeProfit))
+		if f.EntryPrice > 0 {
+			risk := f.EntryPrice - f.StopLoss
+			if risk <= 0 {
+				risk = 1e-6
+			}
+			b.WriteString(fmt.Sprintf("> 📊 盈亏比 `1 : %.2f`　｜　📌 建议 **`%s`**\n",
+				(f.TakeProfit-f.EntryPrice)/risk, f.Recommendation))
+		} else {
+			b.WriteString(fmt.Sprintf("> 📌 建议 **`%s`**\n", f.Recommendation))
 		}
-		b.WriteString(fmt.Sprintf("> 📊 盈亏比 `1 : %.2f`　｜　📌 建议 **`%s`**\n",
-			(f.TakeProfit-f.EntryPrice)/risk, f.Recommendation))
 	} else {
-		b.WriteString(fmt.Sprintf("> 📌 建议 **`%s`**\n", f.Recommendation))
+		b.WriteString("> 本次没有可执行的买入价位。\n")
 	}
 	b.WriteString("\n")
 	if f.Reasoning != "" {
@@ -458,7 +469,7 @@ func writeHoldAdvice(b *strings.Builder, s *types.AgentState) {
 	b.WriteString("## 九、与您当前持仓的对照\n\n")
 	bestCode, bestName := "", ""
 	for i, a := range advices {
-		a = agent.GuardHoldAdvice(a, s.Final)
+		a = agent.GuardHoldAdvice(a, s.Final, s.Quant)
 		if i == 0 {
 			bestCode, bestName = a.BestCode, a.BestName
 		}

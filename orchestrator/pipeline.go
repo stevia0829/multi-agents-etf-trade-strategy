@@ -80,11 +80,21 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 	p.Screener.CurrentHolds = holds
 	p.Regime.AsOf = p.Screener.AsOf
 	state.MarketRegime = p.Regime.MarketForScreening(ctx)
-	scr, err := p.Screener.RunWithMomentumRule(ctx, p.MomentumRule, state.MarketRegime)
+	screener := *p.Screener
+	screener.Rotation.Params.MinHistoryBars = 60
+	// 历史盘前复盘只能使用当时已完成的日线；外围市场分析继续使用调用方的原始时刻。
+	if !screener.AsOf.IsZero() && screener.AsOf.Hour() < 15 && state.MarketRegime.AsOfDate != "" {
+		anchor, err := time.ParseInLocation("2006-01-02 15:04", state.MarketRegime.AsOfDate+" 15:10", screener.AsOf.Location())
+		if err != nil {
+			return nil, err
+		}
+		screener.AsOf = anchor
+	}
+	scr, err := screener.RunWithMomentumRule(ctx, p.MomentumRule, state.MarketRegime)
 	if err != nil {
 		return nil, fmt.Errorf("screener: %w", err)
 	}
-	if scr == nil || len(scr.Top5) == 0 {
+	if scr == nil {
 		return nil, fmt.Errorf("no qualified ETF found")
 	}
 	state.Screener = scr
@@ -92,6 +102,22 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 	state.CandidateRegimes = p.Regime.CandidateRisks(ctx, state.MarketRegime, scr.Top5)
 	if p.Regime.Policy != agent.RegimeLegacy {
 		agent.SelectRiskEligible(scr, state.CandidateRegimes, p.Screener.TopN)
+	}
+	state.Quant, err = agent.ConfirmDailyRanking(ctx, &screener, p.Regime, p.MomentumRule, state)
+	if err != nil {
+		return nil, fmt.Errorf("量化确认: %w", err)
+	}
+	if len(scr.Top5) == 0 {
+		state.Regime = state.MarketRegime
+		state.Final, err = p.Final.Run(ctx, state)
+		return state, err
+	}
+	// 续持时主分析对象可能是原持仓，新闻、技术及资金分析须与量化目标对齐。
+	for _, e := range scr.Top5 {
+		if e.ETF.Code == state.Quant.Target {
+			scr.Best = e
+			break
+		}
 	}
 	state.Regime = agent.RegimeForCode(state, scr.Best.ETF.Code)
 	target := scr.Best

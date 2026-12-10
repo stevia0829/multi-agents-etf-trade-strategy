@@ -43,39 +43,7 @@ func runStylePreview(ctx context.Context, rule, held string, now time.Time) (age
 	if err != nil {
 		return agent.StyleSignal{}, nil, err
 	}
-	snap := styleSnapshot{ETFDataSource: base, bars: map[string][]types.KLine{}}
-	var mu sync.Mutex
-	var missing []string
-	workers := make(chan struct{}, 4)
-	var wg sync.WaitGroup
-	for _, item := range agent.Strategy3Pool {
-		if ctx.Err() != nil {
-			break
-		}
-		workers <- struct{}{}
-		wg.Add(1)
-		go func(code string) {
-			defer wg.Done()
-			defer func() { <-workers }()
-			if ctx.Err() != nil {
-				return
-			}
-			count := 61
-			if code == "510300" || code == "518880" || code == "511090" {
-				count = 201
-			}
-			bars, err := ds.GetKLine(code, count)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil || len(bars) == 0 {
-				missing = append(missing, code)
-				return
-			}
-			snap.bars[code] = bars
-		}(item.Code)
-	}
-	wg.Wait()
-	sort.Strings(missing)
+	snap, missing := loadStyleSnapshot(ctx, ds, agent.RegimeDefensive)
 	if err := ctx.Err(); err != nil {
 		return agent.StyleSignal{}, missing, err
 	}
@@ -96,4 +64,47 @@ func runStylePreview(ctx context.Context, rule, held string, now time.Time) (age
 		return s, missing, err
 	}
 	return s, missing, ds.ValidateSnapshot(time.Now())
+}
+
+// 两个尾盘入口共用同一轮行情，今日和前一交易日的排名从同一份历史中截取。
+func loadStyleSnapshot(ctx context.Context, ds *datasource.ClosePreviewDataSource, policy string) (styleSnapshot, []string) {
+	snap := styleSnapshot{ETFDataSource: ds, bars: map[string][]types.KLine{}}
+	var mu sync.Mutex
+	var missing []string
+	workers := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, item := range agent.Strategy3Pool {
+		if ctx.Err() != nil {
+			break
+		}
+		workers <- struct{}{}
+		wg.Add(1)
+		go func(code string) {
+			defer wg.Done()
+			defer func() { <-workers }()
+			if ctx.Err() != nil {
+				return
+			}
+			count := 61
+			if policy == agent.RegimeAsset || policy == agent.RegimeRecovery || code == "510300" || code == "518880" || code == "518850" || code == "511090" {
+				count = 201
+			}
+			bars, err := ds.GetKLine(code, count)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil || len(bars) == 0 {
+				missing = append(missing, code)
+				return
+			}
+			snap.bars[code] = bars
+		}(item.Code)
+	}
+	wg.Wait()
+	sort.Strings(missing)
+	return snap, missing
+}
+
+type dailyCloseSnapshot struct {
+	styleSnapshot
+	datasource.RealtimeQuoter
 }

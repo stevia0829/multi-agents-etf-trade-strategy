@@ -158,7 +158,33 @@ type FinalPick struct {
 	Rationale      string  `json:"rationale"`
 }
 
+// StyleSignal 同时记录风格依据、两日可买首选与持仓决策。Cap 是目标仓位上限。
+type StyleSignal struct {
+	SignalDate     string
+	MarketDate     string
+	MarketTrend    string
+	PriceVsMA20    float64
+	Style          string
+	PreviousLeader string
+	Leader         string
+	Target         string
+	Name           string
+	Sector         string
+	AssetTrend     string
+	Score          float64
+	Cap            float64
+	KeepAllocation bool
+	EntryConfirmed bool
+	Reason         string
+}
+
+// AllowsBuy 校验同一标的的量化新增权限，供综合决策、竞价复核和盘中观察共用。
+func (s *StyleSignal) AllowsBuy(code string) bool {
+	return s != nil && s.EntryConfirmed && !s.KeepAllocation && s.Cap > 0 && code != "" && code == s.Target && code == s.Leader && code == s.PreviousLeader
+}
+
 type AgentState struct {
+	Quant *StyleSignal `json:"quant_signal,omitempty"`
 	// RunMode 标记报告的执行语义；close-preview 表示尾盘预估、当日执行。
 	RunMode string `json:"run_mode,omitempty"`
 	// MarketDataTime 是尾盘模式使用的最早实时报价时间，用于暴露数据新鲜度。
@@ -301,6 +327,7 @@ type HoldAdvice struct {
 
 // IntradayWatchConfig 盘中盯盘的输入配置。
 type IntradayWatchConfig struct {
+	Quant         *StyleSignal
 	CurrentHolds  []string            // 当前持仓代码列表
 	HoldCosts     map[string]float64  // 持仓成本价（可选，code→cost）；缺省则该标的浮盈类信号退化
 	FinalDecision *FinalDecision      // 今日早报的最终决策（可为 nil，退化到纯实时信号）

@@ -28,24 +28,7 @@ func MomentumStyle(rule string, market *types.RegimeAnalysis) (string, error) {
 	}
 }
 
-// StyleSignal 同时记录风格依据、两日可买首选与持仓决策。Cap 是目标仓位上限。
-type StyleSignal struct {
-	SignalDate     string
-	MarketDate     string
-	MarketTrend    string
-	PriceVsMA20    float64
-	Style          string
-	PreviousLeader string
-	Leader         string
-	Target         string
-	Name           string
-	Sector         string
-	AssetTrend     string
-	Score          float64
-	Cap            float64
-	KeepAllocation bool
-	Reason         string
-}
+type StyleSignal = types.StyleSignal
 
 type styleRanking struct {
 	screen *types.ScreenerResult
@@ -108,29 +91,34 @@ func EvaluateStyleSignal(ctx context.Context, ds datasource.ETFDataSource, rule 
 	if err != nil {
 		return result, err
 	}
+	return confirmStyle(ctx, ds, r, today, result, previousClose, held)
+}
+
+func confirmStyle(ctx context.Context, ds datasource.ETFDataSource, regime *RegimeAgent, today styleRanking, result StyleSignal, previousClose time.Time, held string) (StyleSignal, error) {
 	if !previousClose.IsZero() {
 		if previousClose.Format("2006-01-02") >= result.SignalDate {
 			return result, fmt.Errorf("两日确认需要前一交易日")
 		}
-		r.AsOf = previousClose
-		prevMarket, err := r.Run(ctx)
+		priorRegime := *regime
+		priorRegime.AsOf = previousClose
+		prevMarket, err := priorRegime.Run(ctx)
 		if err != nil {
 			return result, err
 		}
 		if prevMarket.AsOfDate != previousClose.Format("2006-01-02") {
 			return result, fmt.Errorf("前日沪深300行情缺失")
 		}
-		prior, err := rankStyle(ctx, ds, previousClose, style, r, prevMarket)
+		prior, err := rankStyle(ctx, ds, previousClose, result.Style, &priorRegime, prevMarket)
 		if err != nil {
 			return result, err
 		}
 		result.PreviousLeader = prior.leader()
 	}
-	result.decide(today, held)
+	decideStyle(&result, today, held)
 	return result, nil
 }
 
-func (s *StyleSignal) decide(today styleRanking, held string) {
+func decideStyle(s *StyleSignal, today styleRanking, held string) {
 	s.Leader = today.leader()
 	best := today.screen.Best
 	risk := today.risks[best.ETF.Code]
@@ -149,10 +137,11 @@ func (s *StyleSignal) decide(today styleRanking, held string) {
 		return
 	}
 	s.Reason = "沿用当前标的及风控上限"
+	h := best.ETF.History
+	up := len(h) >= 2 && h[len(h)-1].Date.Format("2006-01-02") == s.SignalDate && h[len(h)-1].Close > h[len(h)-2].Close
+	s.EntryConfirmed = s.Leader != "" && s.Leader == s.PreviousLeader && up
 	if held != best.ETF.Code {
-		h := best.ETF.History
-		up := len(h) >= 2 && h[len(h)-1].Date.Format("2006-01-02") == s.SignalDate && h[len(h)-1].Close > h[len(h)-2].Close
-		if s.Leader == s.PreviousLeader && s.Leader != "" && up {
+		if s.EntryConfirmed {
 			s.Reason = "同一方案连续两日获选，且信号价高于昨收"
 		} else {
 			s.Reason = "入场确认未满足，目标为空仓"
@@ -171,4 +160,66 @@ func (s *StyleSignal) decide(today styleRanking, held string) {
 	}
 	s.Target, s.Name, s.Sector = best.ETF.Code, best.ETF.Name, best.ETF.Sector
 	s.Cap, s.Score, s.AssetTrend = risk.PositionCap, best.Score, risk.Trend
+}
+
+// ConfirmDailyRanking 将同一套纯量化入场与续持规则作用于日报已完成的排名。
+// 使用基准的相邻交易日，覆盖周末、休市及盘前读取上一交易日收盘的情况。
+func ConfirmDailyRanking(ctx context.Context, s *ScreenerAgent, r *RegimeAgent, rule string, st *types.AgentState) (*StyleSignal, error) {
+	market := st.MarketRegime
+	result := StyleSignal{MarketDate: market.AsOfDate, MarketTrend: market.Trend, PriceVsMA20: market.PriceVsMA20}
+	style, err := MomentumStyle(rule, market)
+	if err != nil {
+		result.KeepAllocation, result.Reason = true, "大盘风控缺失，维持原仓位"
+		return &result, nil
+	}
+	result.Style = style
+	bars, err := s.DS.GetKLineAsOf(r.Benchmark, 2, s.AsOf)
+	if err != nil || len(bars) < 2 {
+		return nil, fmt.Errorf("缺少沪深300相邻交易日行情，无法确认量化权限")
+	}
+	last, prev := bars[len(bars)-1], bars[len(bars)-2]
+	result.SignalDate = last.Date.Format("2006-01-02")
+	priorDate := prev.Date.Format("2006-01-02")
+	if priorDate >= result.SignalDate || (market.AsOfDate != result.SignalDate && market.AsOfDate != priorDate) {
+		return nil, fmt.Errorf("沪深300风控日期与排名日期未对齐")
+	}
+	for _, code := range st.CurrentHolds {
+		h, err := s.DS.GetKLineAsOf(code, 60, s.AsOf)
+		if err != nil || len(h) < 60 || h[len(h)-1].Close <= 0 || h[len(h)-1].Date.Format("2006-01-02") != result.SignalDate {
+			result.KeepAllocation, result.Reason = true, "持仓 "+code+" 的行情缺失，维持原仓位"
+			return &result, nil
+		}
+	}
+	if len(st.Screener.Top5) == 0 {
+		result.Reason = "无合格候选"
+		return &result, nil
+	}
+	screen := *st.Screener
+	if s.TopN > 0 && len(screen.Top5) > s.TopN {
+		screen.Top5 = screen.Top5[:s.TopN]
+	}
+	ranking := styleRanking{&screen, st.CandidateRegimes}
+	held := ""
+	for _, c := range screen.Top5 {
+		if !c.IsCurrentHold {
+			continue
+		}
+		if c.ETF.Code == screen.Best.ETF.Code {
+			held = c.ETF.Code
+			break
+		}
+		if held == "" && ranking.eligible(c) && c.Action != string(ActionAvoid) {
+			held = c.ETF.Code
+		}
+	}
+	zone, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		return nil, err
+	}
+	prior, err := time.ParseInLocation("2006-01-02 15:04", priorDate+" 15:10", zone)
+	if err != nil {
+		return nil, err
+	}
+	confirmed, err := confirmStyle(ctx, s.DS, r, ranking, result, prior, held)
+	return &confirmed, err
 }

@@ -317,7 +317,19 @@ func BuildHoldAdvices(currentHolds []string, top []types.ScoredETF, final ...*ty
 
 // GuardHoldAdvice 保留动量排名事实，但执行建议必须服从最终风险过滤。
 // 缺少最终决策时仅保留原动量对照，不推断宏观状态。
-func GuardHoldAdvice(a types.HoldAdvice, final *types.FinalDecision) types.HoldAdvice {
+func GuardHoldAdvice(a types.HoldAdvice, final *types.FinalDecision, quant ...*types.StyleSignal) types.HoldAdvice {
+	if len(quant) > 0 && quant[0] != nil && final != nil {
+		q := quant[0]
+		a.BestCode, a.BestName = q.Target, q.Name
+		for _, r := range final.HoldReviews {
+			if r.ETFCode == a.CurrentHold {
+				a.Action, a.ActionDesc, a.Suggestion = r.Action, r.ActionDesc, r.ActionDesc+"。"+r.Rationale
+				return a
+			}
+		}
+		a.Action, a.ActionDesc, a.Suggestion = "observe", "观察", q.Reason+"。持仓评审缺失，暂停加仓。"
+		return a
+	}
 	if final == nil {
 		return a
 	}

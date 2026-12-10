@@ -38,6 +38,25 @@ func TestStylePreviewFreezesMarketAtPreviousClose(t *testing.T) {
 	if s.MarketDate != prev.Format("2006-01-02") || s.MarketTrend != "bull" || s.Style != "single" {
 		t.Fatalf("partial index quote contaminated the style decision: %+v", s)
 	}
+	ctx := context.Background()
+	r := agent.NewRegimeAgent(snap)
+	market, err := r.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen := agent.NewScreenerAgent(snap)
+	screen.Rotation.Params.MinHistoryBars = 60
+	rows, err := screen.RunWithMomentumRule(ctx, "weak-ma20", market)
+	if err != nil {
+		t.Fatal(err)
+	}
+	risks := r.CandidateRisks(ctx, market, rows.Top5)
+	agent.SelectRiskEligible(rows, risks, screen.TopN)
+	st := &types.AgentState{MarketRegime: market, CandidateRegimes: risks, Screener: rows}
+	q, err := agent.ConfirmDailyRanking(ctx, screen, r, "weak-ma20", st)
+	if err != nil || *q != s || q.Target == "" || !q.AllowsBuy(q.Target) {
+		t.Fatalf("纯量化和综合日报的入场依据不一致: %+v %+v %v", s, q, err)
+	}
 	old, err := snap.GetKLineAsOf("510300", 1, prev)
 	if err != nil || len(old) != 1 || old[0].IsPartial || old[0].Close < 1 {
 		t.Fatalf("invalid prior close: %v %v", old, err)

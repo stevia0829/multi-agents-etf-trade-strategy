@@ -157,3 +157,69 @@ func TestPreOpenDecisionLimitPreservesSellsAndAllowsBullBuys(t *testing.T) {
 		}
 	}
 }
+
+func TestQuantPermissionBoundsAllFinalPaths(t *testing.T) {
+	const code = "513100"
+	confirmed := types.StyleSignal{Target: code, Leader: code, PreviousLeader: code, EntryConfirmed: true, Cap: .2}
+	for _, tc := range []struct {
+		name     string
+		q        types.StyleSignal
+		held     string
+		wantPick bool
+		wantHold string
+	}{
+		{"confirmed", confirmed, "", true, ""},
+		{"first day", types.StyleSignal{Leader: code, PreviousLeader: "512800"}, "", false, ""},
+		{"exit", types.StyleSignal{Leader: code, PreviousLeader: "512800"}, "512800", false, "rotate"},
+		{"retain", types.StyleSignal{Target: code, Leader: "512800", PreviousLeader: code, Cap: .2}, code, false, "keep"},
+		{"missing", types.StyleSignal{KeepAllocation: true}, code, false, "observe"},
+	} {
+		for _, model := range []decisionTestLLM{
+			{reply: `{"recommendation":"strong_buy","picks":[{"etf_code":"512800","recommendation":"strong_buy"}],"reasoning":"买入银行ETF"}`},
+			{err: errors.New("offline")},
+		} {
+			st := decisionTestState("bull")
+			st.Quant = &tc.q
+			if tc.held != "" {
+				st.CurrentHolds = []string{tc.held}
+			}
+			got, err := NewFinalAgent(model).Run(context.Background(), st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantPick {
+				if len(got.Picks) != 1 || got.Picks[0].ETFCode != code || got.Picks[0].PositionCap != .2 || got.PositionCap != .2 {
+					t.Fatalf("%s: %+v", tc.name, got)
+				}
+			} else if len(got.Picks) > 0 || got.EntryPrice != 0 || got.Recommendation == "buy" || got.Recommendation == "strong_buy" {
+				t.Fatalf("%s: reopened entry: %+v", tc.name, got)
+			}
+			if tc.wantHold != "" && (len(got.HoldReviews) != 1 || got.HoldReviews[0].Action != tc.wantHold) {
+				t.Fatalf("%s: %+v", tc.name, got.HoldReviews)
+			}
+			if strings.Contains(got.Reasoning, "买入银行ETF") {
+				t.Fatal("未经确认的模型执行建议进入报告")
+			}
+		}
+	}
+	st := decisionTestState("bull")
+	st.Quant = &confirmed
+	got, err := NewFinalAgent(decisionTestLLM{reply: `{"recommendation":"avoid"}`}).Run(context.Background(), st)
+	if err != nil || got.Recommendation != "avoid" || len(got.Picks) != 0 {
+		t.Fatalf("辅助否决失效: %+v %v", got, err)
+	}
+}
+
+func TestPreOpenCannotAddSecondQuantTarget(t *testing.T) {
+	st := decisionTestState("bull")
+	st.Final = &types.FinalDecision{Recommendation: "buy", PositionCap: .2}
+	st.Quant = &types.StyleSignal{Leader: "513100", PreviousLeader: "513100", Target: "513100", EntryConfirmed: true, Cap: .2}
+	out := &types.PreOpenAnalysis{Snapshots: []types.PreOpenSnapshot{
+		{ETFCode: "513100", Verdict: "on_target", AdjEntry: 2},
+		{ETFCode: "512800", Verdict: "chase", AdjEntry: 1},
+	}}
+	applyPreOpenDecisionLimit(out, st)
+	if out.Snapshots[0].Verdict != "on_target" || out.Snapshots[1].Verdict != "abandon" || out.Snapshots[1].AdjEntry != 0 {
+		t.Fatalf("竞价复核突破量化权限: %+v", out)
+	}
+}

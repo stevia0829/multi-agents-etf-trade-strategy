@@ -188,6 +188,11 @@ const finalSystemPrompt = `你是一名拥有 20 年实战经验的"首席投资
   · 严禁让 hold_reviews 改变 recommendation / picks / 价格方案。`
 
 func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.FinalDecision, error) {
+	if st.Screener != nil && len(st.Screener.Top5) == 0 && st.Quant != nil {
+		dec := &types.FinalDecision{GeneratedAt: time.Now(), Recommendation: "avoid", HoldReviews: buildHoldReviewsFallback(st)}
+		enforceQuantPermission(st, dec)
+		return dec, nil
+	}
 	if st.Screener == nil || len(st.Screener.Top5) == 0 {
 		return nil, fmt.Errorf("no candidate ETF")
 	}
@@ -210,6 +215,7 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 			"indicators":   target.Indicators,
 		},
 		// Top5 候选清单（用于 LLM 在 picks 中比较 / 选择）
+		"quant_signal":      st.Quant,
 		"top5":              summarizeTop5(st.Screener.Top5),
 		"news_list":         st.NewsList,
 		"tech_list":         st.TechList,
@@ -244,7 +250,11 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 		GeneratedAt:    time.Now(),
 	}
 
-	err := callLLMJSON(ctx, a.LLM, finalSystemPrompt, user, dec, func(raw string) {
+	prompt := finalSystemPrompt
+	if st.Quant != nil {
+		prompt += "\n量化权限优先于上面的精选规则。quant_signal.Target 是唯一允许的标的。仅在 EntryConfirmed 且 Cap 大于零且 KeepAllocation 为假时可以新增。其他标的只做分析。消息面、技术面和资金只能维持或降低建议。"
+	}
+	err := callLLMJSON(ctx, a.LLM, prompt, user, dec, func(raw string) {
 		if dec.Reasoning == "" {
 			dec.Reasoning = raw
 		}
@@ -254,6 +264,8 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 		return dec, nil
 	}
 
+	modelReco := dec.Recommendation
+	modelCap := dec.PositionCap
 	// 评分、阈值和宏观否决由代码统一执行，模型输出不能覆盖交易规则。
 	applyScoreAndRegime(dec, st)
 	if capped, note := CapByPremium(dec.Recommendation, target.ETF.PremiumPct); note != "" {
@@ -309,6 +321,19 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 	} else {
 		dec.HoldReviews = sanitizeHoldReviews(dec.HoldReviews, st)
 	}
+	if st.Quant != nil {
+		switch {
+		case modelReco == "avoid", modelReco == "hold" && dec.Recommendation != "avoid", modelReco == "buy" && dec.Recommendation == "strong_buy":
+			if modelReco != dec.Recommendation {
+				dec.DecisionNotes = append(dec.DecisionNotes, "辅助评审将执行建议降为 "+modelReco)
+			}
+			dec.Recommendation = modelReco
+		}
+	}
+	if st.Quant != nil && modelCap > 0 && modelCap < dec.PositionCap {
+		dec.PositionCap = modelCap
+	}
+	enforceQuantPermission(st, dec)
 	guardHoldReviewRotation(dec)
 	return dec, nil
 }
@@ -375,7 +400,75 @@ func RuleBasedDecision(dec *types.FinalDecision, st *types.AgentState) {
 	if len(dec.HoldReviews) == 0 {
 		dec.HoldReviews = buildHoldReviewsFallback(st)
 	}
+	enforceQuantPermission(st, dec)
 	guardHoldReviewRotation(dec)
+}
+
+// enforceQuantPermission 在模型、规则兜底及价格校验结束后统一约束执行字段。
+func enforceQuantPermission(st *types.AgentState, dec *types.FinalDecision) {
+	q := st.Quant
+	if q == nil {
+		return
+	}
+	target := q.Target
+	buy := q.AllowsBuy(dec.TargetETF.ETF.Code)
+	dec.PositionCap = math.Min(dec.PositionCap, q.Cap)
+	if dec.PositionCap <= 0 {
+		buy = false
+	}
+	switch {
+	case q.KeepAllocation:
+		dec.Recommendation = "hold"
+	case target == "":
+		dec.Recommendation = "avoid"
+	case !buy && dec.Recommendation != "avoid":
+		dec.Recommendation = "hold"
+	}
+	note := q.Reason
+	switch {
+	case q.KeepAllocation:
+		note += "。维持现有配置，暂停新增"
+	case target == "":
+		note += "。量化目标为空仓"
+	default:
+		note += fmt.Sprintf("。量化目标 %s，仓位上限 %.0f%%", target, 100*q.Cap)
+	}
+	dec.DecisionNotes = append(dec.DecisionNotes, note)
+	// 同一只持仓不能同时增持和减仓，持仓评审只可收紧量化许可。
+	for i := range dec.HoldReviews {
+		r := &dec.HoldReviews[i]
+		switch {
+		case q.KeepAllocation:
+			r.Action, r.ActionDesc, r.Rationale = "observe", "维持原仓位", note
+		case r.ETFCode != target:
+			r.Action, r.ActionDesc, r.Rationale = "rotate", "退出原持仓", note
+		case r.Action == "trim" || r.Action == "rotate":
+			if dec.Recommendation != "avoid" {
+				dec.Recommendation = "hold"
+			}
+			r.ActionDesc = holdActionDesc(r.Action)
+			r.Rationale = fmt.Sprintf("量化允许续持，辅助评审建议%s。消息面 %s，技术趋势 %s。", r.ActionDesc, r.NewsBias, r.TechTrend)
+		default:
+			r.ActionDesc = holdActionDesc(r.Action)
+			r.Rationale = fmt.Sprintf("量化目标与持仓一致。辅助评审：%s，消息面 %s，技术趋势 %s。", r.ActionDesc, r.NewsBias, r.TechTrend)
+		}
+	}
+	dec.Picks = nil
+	if target == "" || target != dec.TargetETF.ETF.Code {
+		dec.TargetETF = types.ScoredETF{}
+	}
+	if buy && (dec.Recommendation == "buy" || dec.Recommendation == "strong_buy") && dec.PositionCap > 0 {
+		e := dec.TargetETF.ETF
+		dec.Picks = []types.FinalPick{{ETFCode: target, ETFName: e.Name, Sector: e.Sector, Recommendation: dec.Recommendation,
+			PositionCap: dec.PositionCap, Conviction: dec.OverallScore, EntryPrice: dec.EntryPrice, StopLoss: dec.StopLoss, TakeProfit: dec.TakeProfit, Rationale: note}}
+	} else {
+		dec.EntryPrice, dec.StopLoss, dec.TakeProfit = 0, 0, 0
+	}
+	if st.Screener == nil || len(st.Screener.Top5) == 0 {
+		dec.Reasoning = note
+		return
+	}
+	dec.Reasoning = fmt.Sprintf("%s。消息面 %.1f、技术面 %.1f、资金面 %.1f；综合分 %.1f，基础建议 %s，最终建议 %s。", note, scoreOr(st.News, 50), scoreOrT(st.Tech, 50), scoreOrM(st.MoneyFlow, 50), dec.OverallScore, dec.BaseRecommendation, dec.Recommendation)
 }
 
 func guardHoldReviewRotation(dec *types.FinalDecision) {

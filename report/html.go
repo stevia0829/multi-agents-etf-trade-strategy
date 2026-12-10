@@ -78,7 +78,7 @@ func BuildHTML(state *types.AgentState, now time.Time) (string, error) {
 		advices = []types.HoldAdvice{*state.HoldAdvice}
 	}
 	for _, a := range advices {
-		v.Holds = append(v.Holds, agent.GuardHoldAdvice(a, state.Final))
+		v.Holds = append(v.Holds, agent.GuardHoldAdvice(a, state.Final, state.Quant))
 	}
 	funcs := template.FuncMap{
 		"num": func(n float64) string { return fmt.Sprintf("%.2f", n) },
@@ -206,8 +206,9 @@ const reportHTML = `<!doctype html>
 </style></head><body><main class="page">
 <header class="top"><div><div class="eyebrow">ETF STRATEGY / DAILY BRIEF</div><h1>{{.Title}}</h1><div class="meta">行情基准日 {{if .AsOf}}{{.AsOf}}{{else}}待确认{{end}} · 生成于 {{.Generated}}</div></div><nav class="links"><a href="{{.BaseName}}.md" download>Markdown</a><a href="{{.BaseName}}.json" download>结构化数据</a></nav></header>
 {{with .State.Screener}}{{with .MomentumBasis}}<p class="small">动量评分依据：{{.}}</p>{{end}}{{end}}
+{{with .State.Quant}}<p>量化信号日 {{.SignalDate}} · 前日首选 {{if .PreviousLeader}}{{.PreviousLeader}}{{else}}无{{end}} · 本日首选 {{if .Leader}}{{.Leader}}{{else}}无{{end}} · {{.Reason}}</p>{{end}}
 {{if eq .State.RunMode "close-preview"}}<div class="notice">尾盘预估 · {{if .DataTime}}行情最早时间 {{.DataTime}}。{{end}}当天日K尚未收盘，实时价覆盖临时收盘价，成交量按中性处理。此页不是正式收盘确认。</div>{{end}}
-<section class="hero"><div class="card decision"><span class="pill">{{if eq .Final.Recommendation "avoid"}}先看风险，再看机会{{else}}规则结论 · 执行前复核{{end}}</span><h2>{{label .Final.Recommendation}}</h2><p>{{.Action}}</p><div class="statrow"><div><span class="meta">综合加权分</span><div class="big">{{num .Final.OverallScore}}<span style="font-size:14px"> / 100</span></div></div><div><span class="meta">策略仓位上限</span><div class="big">{{with .State.Regime}}{{pct .PositionCap}}{{else}}—{{end}}</div></div></div><p class="subscore">基础建议：{{label .Final.BaseRecommendation}} → 风险过滤后：{{label .Final.Recommendation}}</p></div>
+<section class="hero"><div class="card decision"><span class="pill">{{if eq .Final.Recommendation "avoid"}}先看风险，再看机会{{else}}规则结论 · 执行前复核{{end}}</span><h2>{{label .Final.Recommendation}}</h2><p>{{.Action}}</p><div class="statrow"><div><span class="meta">综合加权分</span><div class="big">{{num .Final.OverallScore}}<span style="font-size:14px"> / 100</span></div></div><div><span class="meta">策略仓位上限</span><div class="big">{{if and .State.Quant .State.Quant.KeepAllocation}}维持原仓{{else}}{{pct .Final.PositionCap}}{{end}}</div></div></div><p class="subscore">基础建议：{{label .Final.BaseRecommendation}} → 风险过滤后：{{label .Final.Recommendation}}</p></div>
 <aside class="card"><h3>为什么是这个结论</h3><ul class="notes">{{range .Final.DecisionNotes}}<li>{{.}}</li>{{else}}<li>暂无额外风险过滤说明；请同时查看市场状态和候选数据完整性。</li>{{end}}</ul><p class="small">综合分描述标的强弱，最终动作还受宏观风险、溢价和回撤冷却限制。策略仓位上限针对本策略资金。</p></aside></section>
 {{with .SectorWatch}}<div class="section-title"><h2>板块动量观察</h2></div><section class="card"><ul class="notes">{{range .}}<li>{{.}}</li>{{end}}</ul><p class="small">观察条件用于下次策略运行时复核，开仓以本次最终建议和总仓位上限为准。</p></section>{{end}}
 <div class="section-title"><h2>评分与市场状态</h2><span>评分与明细使用同一计算口径</span></div><section class="grid"><div class="card"><h3>六项因子贡献</h3><div class="table-wrap"><table><thead><tr><th>维度</th><th>子分</th><th>权重</th><th>相对调整</th><th>贡献</th></tr></thead><tbody>{{range .Factors}}<tr><td>{{.Name}}</td><td class="number">{{num .Score}}</td><td>{{pct .Weight}}</td><td>{{adj .Adjustment}}</td><td class="number">{{num .Part}}<span class="bar"><i style="width:{{bar .Score}}%"></i></span></td></tr>{{end}}<tr class="total"><td colspan="4">综合加权分</td><td>{{num .Final.OverallScore}}</td></tr></tbody></table></div></div>

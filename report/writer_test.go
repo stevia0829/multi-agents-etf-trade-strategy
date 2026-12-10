@@ -91,7 +91,7 @@ func TestBuildMarkdown_ClosePreviewDisclosure(t *testing.T) {
 	state.MarketDataPartial = true
 	state.MarketDataTime = time.Date(2026, 8, 18, 14, 50, 10, 0, time.Local)
 	md := BuildMarkdown(state, time.Date(2026, 8, 18, 14, 50, 20, 0, time.Local))
-	for _, want := range []string{"尾盘决策报告", "14:56 前", "尚未收盘", "实时价已覆盖"} {
+	for _, want := range []string{"尾盘决策报告", "本次运行时的有效报价", "尚未收盘", "实时价已覆盖"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("close-preview markdown should contain %q", want)
 		}

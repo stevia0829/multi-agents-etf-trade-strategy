@@ -188,7 +188,7 @@ func (a *PreOpenAgent) Run(ctx context.Context, state *types.AgentState) (*types
 func applyPreOpenDecisionLimit(out *types.PreOpenAnalysis, state *types.AgentState) {
 	reco := CapRecommendation(state.Final.Recommendation, state.Regime)
 	allowBuy := reco == "buy" || reco == "strong_buy"
-	changed := !allowBuy
+	changed := !allowBuy || state.Quant != nil
 	holds := map[string]struct{}{}
 	for _, code := range normalizePreOpenHolds(state) {
 		holds[code] = struct{}{}
@@ -197,6 +197,9 @@ func applyPreOpenDecisionLimit(out *types.PreOpenAnalysis, state *types.AgentSta
 		s := &out.Snapshots[i]
 		candidateReco := CapRecommendation(reco, RegimeForCode(state, s.ETFCode))
 		candidateAllowBuy := allowBuy && (candidateReco == "buy" || candidateReco == "strong_buy")
+		if q := state.Quant; q != nil {
+			candidateAllowBuy = candidateAllowBuy && q.AllowsBuy(s.ETFCode)
+		}
 		if _, held := holds[s.ETFCode]; held && (s.HoldAction == "trim" || s.HoldAction == "rotate") {
 			applyReduceRule(s, types.HoldReview{Action: s.HoldAction})
 			changed = true
@@ -213,7 +216,10 @@ func applyPreOpenDecisionLimit(out *types.PreOpenAnalysis, state *types.AgentSta
 		}
 		changed = true
 		s.AdjEntry = 0
-		if candidateReco == "avoid" {
+		if state.Quant != nil {
+			s.Verdict = "abandon"
+			s.Note = "量化或综合日报未放行本次买入"
+		} else if candidateReco == "avoid" {
 			s.Verdict = "abandon"
 			s.Note = "主报告风险否决，暂停新开仓与轮动买入"
 		} else {
