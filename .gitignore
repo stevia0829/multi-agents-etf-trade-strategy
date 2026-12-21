@@ -14,8 +14,14 @@ config/secrets.json
 # claw/微信桥维护的实时持仓（个人仓位，不入库）
 holding.json
 
+# 交易日生成的日报、快照和盘中记录只保留在运行机器上
+/dca/index.csv
+/dca/reports/
 report/etf-report-*.md
+report/etf-report-*.html
 report/preopen-report-*.md
+report/preopen-report-*.html
+report/intraday/
 report/backtest-*.md
 report/backtest-compare-*.md
 report/state-*.json

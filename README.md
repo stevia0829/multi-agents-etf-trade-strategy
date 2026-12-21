@@ -3,7 +3,7 @@
 | 策略模块 | 决策依据 | 运行与产物 |
 |---|---|---|
 | [ETF 动量轮动](momentum/README.md) | 随沪深300状态切换动量评分，筛出 ETF 后结合消息面、技术面、资金面和风控生成综合建议 | 从仓库根目录运行 `go run .` 生成盘前报告，或运行 `go run . --mode close-preview` 生成尾盘报告。默认输出到 `report/` |
-| [4% 定投](dca/README.md) | 根据估值分位及收盘价，对照分档买入计划 | [计划](dca/plan.json)、[快照索引](dca/index.csv)和[交易日日报](dca/reports/)均在 `dca/`。现有服务器任务在交易日 15:20 更新 |
+| [4% 定投](dca/README.md) | 根据估值分位及收盘价，对照分档买入计划 | 仓库维护[定投计划](dca/plan.json)。交易日 15:20 生成的日报和快照仅保存在运行机器上 |
 
 动量模块的命令分发位于 [momentum/run.go](momentum/run.go)，Go 包和辅助命令沿用仓库根目录的 [go.mod](go.mod)。定投模块的生成程序由服务器托管。修改定投金额、基准价或已建档数时，更新 `dca/plan.json`。
 
@@ -69,4 +69,4 @@ cd etf-dca
 cat dca/README.md
 ```
 
-定投工作目录保留 `dca/plan.json` 和 `dca/reports/YYYY-MM-DD.md` 的相对路径，方便沿用服务器日报任务。
+定投工作目录使用 `dca/plan.json`。服务器任务在生成日报前创建 `dca/reports/`，日报与每日汇总无需提交或推送。已有部署请先查看[日报迁移说明](dca/README.md#自动更新)。
