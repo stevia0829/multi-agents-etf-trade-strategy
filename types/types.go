@@ -184,7 +184,8 @@ func (s *StyleSignal) AllowsBuy(code string) bool {
 }
 
 type AgentState struct {
-	Quant *StyleSignal `json:"quant_signal,omitempty"`
+	PoolLabel string       `json:"pool_label,omitempty"`
+	Quant     *StyleSignal `json:"quant_signal,omitempty"`
 	// RunMode 标记报告的执行语义；close-preview 表示尾盘预估、当日执行。
 	RunMode string `json:"run_mode,omitempty"`
 	// MarketDataTime 是尾盘模式使用的最早实时报价时间，用于暴露数据新鲜度。

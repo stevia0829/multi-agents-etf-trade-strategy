@@ -4,16 +4,25 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"time"
 
 	"github.com/multi-agents-etf-trade-strategy/agent"
+	"github.com/multi-agents-etf-trade-strategy/config"
 	"github.com/multi-agents-etf-trade-strategy/datasource"
 )
 
 func main() {
 	ds := datasource.NewEastMoneyDataSource()
 	rot := agent.NewRotationAgent(ds)
+	plan, err := config.LoadETFPool(config.DefaultPoolFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	rot.Pool = plan.ETFs
+	fmt.Println("候选池", plan.Label())
 	rot.Params.MinScore = -999 // 不过滤，看全部
 	rot.Params.MaxScore = 999
 	rot.Params.TopN = 0

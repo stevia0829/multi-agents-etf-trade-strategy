@@ -22,6 +22,10 @@ report/state-*.json
 report/*.csv
 report/*.json
 report/strategy.py
+report/pool-history/
+report/pool-tests/
+report/pool-review/
+report/pool-two-day-*/
 *.tmp
 *.swp
 .ttadk/

@@ -31,6 +31,8 @@ type ScreenerAgent struct {
 	// 持仓在排名中享有"豁免追加位"：分数本就在 TopN 内不影响，落在 TopN 外则按客观分数追加在末尾。
 	// 不参与 Score 修正、不抬分、不绕过过滤。
 	CurrentHolds []string
+	// PriorPool 为前一交易日实际使用的候选池。未指定时，两日使用同一份名单。
+	PriorPool RotationPool
 
 	Rotation *RotationAgent
 }

@@ -3,10 +3,14 @@ package momentum
 import (
 	"context"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/multi-agents-etf-trade-strategy/agent"
+	"github.com/multi-agents-etf-trade-strategy/config"
 	"github.com/multi-agents-etf-trade-strategy/types"
 )
 
@@ -60,5 +64,109 @@ func TestStylePreviewFreezesMarketAtPreviousClose(t *testing.T) {
 	old, err := snap.GetKLineAsOf("510300", 1, prev)
 	if err != nil || len(old) != 1 || old[0].IsPartial || old[0].Close < 1 {
 		t.Fatalf("invalid prior close: %v %v", old, err)
+	}
+}
+
+func TestPoolChangeUsesLastTradingDaysPublishedRoster(t *testing.T) {
+	zone, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().In(zone)
+	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, zone)
+	previous := day.AddDate(0, 0, -3)
+	snap := styleSnapshot{bars: make(map[string][]types.KLine)}
+	for code, slope := range map[string]float64{"510300": .001, "588000": .003} {
+		for i := 0; i <= 200; i++ {
+			date := previous.AddDate(0, 0, i-199)
+			if i == 200 {
+				date = day
+			}
+			v := math.Exp(slope * float64(i))
+			snap.bars[code] = append(snap.bars[code], types.KLine{
+				Date: date, Open: v, High: v, Low: v, Close: v, Volume: 100, IsPartial: i == 200,
+			})
+		}
+	}
+	old := config.ETFPool{Group: "A", ETFs: agent.RotationPool{{Code: "510300", Name: "沪深300", Sector: "宽基"}}}
+	next := config.ETFPool{Group: "C", ETFs: agent.RotationPool{{Code: "588000", Name: "科创50", Sector: "宽基"}}}
+	plans := []config.ETFPool{old, next}
+	if got := snapshotCodes(plans, []string{"510300", "159851"}); !slices.Equal(got, []string{"510300", "588000", "159851"}) {
+		t.Fatalf("代码未去重或漏掉池外持仓 %v", got)
+	}
+	if got := snapshotCodes(plans[1:], nil); !slices.Contains(got, "510300") {
+		t.Fatal("不参与排名的沪深300仍需取价")
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := old.Save(historyPath(dir, previous.Format(time.DateOnly))); err != nil {
+		t.Fatal(err)
+	}
+	live, err := evaluatePlans(ctx, snap, "weak-ma20", "", now, plans[1:], dir)
+	if err != nil || len(live) != 1 || live[0].Signal.PreviousLeader != "510300" ||
+		live[0].Signal.Leader != "588000" || live[0].Signal.EntryConfirmed {
+		t.Fatalf("新入池标的错误获得两日确认 %v %v", live, err)
+	}
+	// 综合日报也必须用昨天的真实名单，同时只在今日池内排名。
+	r := agent.NewRegimeAgent(snap)
+	market, err := r.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen := agent.NewScreenerAgent(snap)
+	screen.Rotation.Pool, screen.PriorPool = next.ETFs, old.ETFs
+	screen.Rotation.Params.MinHistoryBars = 60
+	top, err := screen.RunWithMomentumRule(ctx, "weak-ma20", market)
+	if err != nil {
+		t.Fatal(err)
+	}
+	risks := r.CandidateRisks(ctx, market, top.Top5)
+	agent.SelectRiskEligible(top, risks, screen.TopN)
+	q, err := agent.ConfirmDailyRanking(ctx, screen, r, "weak-ma20", &types.AgentState{MarketRegime: market, CandidateRegimes: risks, Screener: top})
+	if err != nil || *q != live[0].Signal {
+		t.Fatalf("两个正式入口的生效名单不一致 %+v %v", q, err)
+	}
+	trial, err := evaluatePlans(ctx, snap, "weak-ma20", "", now, plans, "")
+	if err != nil || len(trial) != 2 || !trial[0].Signal.AllowsBuy("510300") || !trial[1].Signal.AllowsBuy("588000") {
+		t.Fatalf("两日固定试验名单不正确 %v %v", trial, err)
+	}
+	if err := outputStylePreview(dir, "weak-ma20", now, plans, trial, nil, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(historyPath(dir, day.Format(time.DateOnly))); !os.IsNotExist(err) {
+		t.Fatal("试验覆盖正式历史")
+	}
+	if err := outputStylePreview(dir, "weak-ma20", now, plans[1:], live, nil, false, false); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := priorLivePool(dir, day, next.ETFs)
+	if err != nil || !slices.Equal(prior, next.ETFs) {
+		t.Fatal("次日无法读取发布后的名单")
+	}
+}
+
+func TestPoolTestIsolationAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := loadComparison(dir); err == nil {
+		t.Fatal("未完成的复核不能生成四组实时对照")
+	}
+	for _, group := range []string{"A", "B", "C", "D"} {
+		p := config.ETFPool{Group: group, AsOf: "2026-12-18", ETFs: agent.Strategy3Pool}
+		if err := p.Save(filepath.Join(dir, "pool-"+group+".json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if plans, err := loadComparison(dir); err != nil || len(plans) != 4 {
+		t.Fatalf("应能载入同日四组 %v", err)
+	}
+	if _, err := priorLivePool(dir, time.Now(), agent.Strategy3Pool); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := priorLivePool(dir, time.Now(), agent.Strategy3Pool[:2])
+	if err != nil || prior == nil || len(prior) != 0 {
+		t.Fatalf("缺少昨日名单时不得给新池补确认 %+v %v", prior, err)
+	}
+	if _, _, err := livePool(filepath.Join(dir, "missing.json"), dir, time.Now()); err == nil {
+		t.Fatal("显式指定错误文件不能静默切换回正式池")
 	}
 }

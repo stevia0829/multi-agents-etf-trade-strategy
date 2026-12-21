@@ -141,6 +141,8 @@ type Engine struct {
 	EntryNextOpen bool
 	// MinHistoryBars 仅用于回测候选资格，默认 60 个交易日；实时 advice 不受影响。
 	MinHistoryBars int
+	// StylePoolAt 只供两日回测使用，按信号日读取当期生效名单。留空沿用静态池。
+	StylePoolAt func(time.Time) agent.RotationPool
 }
 
 func NewEngine(ds datasource.ETFDataSource) *Engine {
@@ -1535,6 +1537,7 @@ func (e *Engine) RunStyleReplay(ctx context.Context, start, end time.Time, rule 
 		return nil, err
 	}
 	var previousClose time.Time
+	var priorPool agent.RotationPool
 	var signals []agent.StyleSignal
 	r, err := e.replayRegimeSignals(ctx, calendar, func(day time.Time, held string, heldCap float64) (regimeReplayTarget, error) {
 		closeTime := time.Date(day.Year(), day.Month(), day.Day(), 15, 10, 0, 0, china)
@@ -1542,11 +1545,18 @@ func (e *Engine) RunStyleReplay(ctx context.Context, start, end time.Time, rule 
 		if previousRisk {
 			anchor = time.Date(day.Year(), day.Month(), day.Day(), 14, 55, 0, 0, china)
 		}
-		s, err := agent.EvaluateStyleSignal(ctx, e.DS, rule, day, anchor, previousClose, held)
+		pool := e.Screener.Rotation.Pool
+		if e.StylePoolAt != nil {
+			pool = e.StylePoolAt(day)
+			if len(pool) == 0 {
+				return regimeReplayTarget{}, fmt.Errorf("%s 无有效候选池", day.Format(time.DateOnly))
+			}
+		}
+		s, err := pool.EvaluateStyleSignal(ctx, e.DS, rule, day, anchor, previousClose, held, priorPool)
 		if err != nil {
 			return regimeReplayTarget{}, err
 		}
-		previousClose = closeTime
+		previousClose, priorPool = closeTime, pool
 		signals = append(signals, s)
 		cap := s.Cap
 		if s.KeepAllocation {

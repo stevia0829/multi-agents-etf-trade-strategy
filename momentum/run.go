@@ -28,7 +28,9 @@ func Run() {
 		skipReport   = flag.Bool("skip-report", false, "仅打印结果，不落地报告")
 		currentHold  = flag.String("current-hold", "", "可选：当前持仓 ETF 代码（支持多个，逗号分隔，如 159915,512660），用于在报告中给出持仓对照与 FinalAgent 持仓评审；留空则跳过该章节，系统不做任何本地持久化")
 		holdFile     = flag.String("hold-file", "holding.json", "持仓文件路径（由 claw/微信桥维护）。intraday 模式下优先于 --current-hold 读取；格式 {\"holds\":[\"159915\",...]} 或裸数组 [\"...\"]；文件不存在则回退到 --current-hold")
-		mode         = flag.String("mode", "advice", "运行模式：advice（默认） / close-preview（尾盘实时决策） / backtest / intraday / style-preview（实时量化风格信号）")
+		mode         = flag.String("mode", "advice", "运行模式：advice（默认） / close-preview（尾盘实时决策） / backtest / intraday / style-preview（实时量化风格信号） / pool-check（离线核对候选池）")
+		poolFile     = flag.String("pool-file", "", "临时试验单个候选池 JSON，不覆盖正式名单或正式历史。默认读 config/etf_pool.json")
+		comparePools = flag.String("compare-pools", "", "style-preview 使用同一份尾盘快照对照指定月度目录中的 A/B/C/D")
 		styleRule    = flag.String("style-rule", "", "动量评分规则：weak-ma20 / weak / single / multi。综合日报默认 weak-ma20，style-preview 默认 weak")
 		regimePolicy = flag.String("regime-policy", agent.DefaultRegimePolicy, "advice风控：asset_defensive（默认，弱市黄金/国债20%旁路） / legacy（原保护） / sector_momentum（弱市板块限仓实验） / asset_v2、asset_recovery（实验）")
 		btStart      = flag.String("bt-start", "", "backtest 起始日 (YYYY-MM-DD)")
@@ -40,6 +42,30 @@ func Run() {
 		btNextOpen   = flag.Bool("bt-next-open", true, "回测使用次日开盘价成交（默认开启，消除前视偏差）；传入 false 仅用于复现旧口径。both_lo 变体忽略此 flag 自带 A/B")
 	)
 	flag.Parse()
+	if *comparePools != "" && (*mode != "style-preview" || *poolFile != "") {
+		fmt.Println("--compare-pools 仅支持 style-preview，不能同时指定 --pool-file")
+		os.Exit(2)
+	}
+	if *poolFile != "" && *mode != "style-preview" && *mode != "close-preview" && *mode != "advice" && *mode != "pool-check" {
+		fmt.Println("此模式不接受 --pool-file")
+		os.Exit(2)
+	}
+	if *mode == "pool-check" {
+		path := *poolFile
+		if path == "" {
+			path = config.DefaultPoolFile
+		}
+		plan, err := config.LoadETFPool(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(path, plan.Label())
+		for _, item := range plan.ETFs {
+			fmt.Println(item.Code, item.Name, item.Sector)
+		}
+		return
+	}
 	if !agent.ValidRegimePolicy(*regimePolicy) {
 		fmt.Println("invalid --regime-policy, expect asset_defensive / legacy / sector_momentum / asset_v2 / asset_recovery")
 		os.Exit(2)
@@ -67,10 +93,34 @@ func Run() {
 		}
 		ctx, cancel := pipelineContext(now)
 		defer cancel()
+		var plans []config.ETFPool
+		historyDir := ""
+		if *comparePools != "" {
+			plans, err = loadComparison(*comparePools)
+		} else {
+			var plan config.ETFPool
+			var source string
+			plan, source, err = livePool(*poolFile, *reportDir, now)
+			if err == nil {
+				fmt.Println("候选文件", source)
+				plans = []config.ETFPool{plan}
+				if *poolFile == "" {
+					historyDir = *reportDir
+				}
+			}
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		trial := *poolFile != "" || *comparePools != ""
 		if *styleRule == "" {
 			*styleRule = "weak"
+			if trial {
+				*styleRule = "weak-ma20"
+			}
 		}
-		signal, missing, err := runStylePreview(ctx, *styleRule, held, now)
+		signals, missing, err := runStylePreview(ctx, *styleRule, held, now, plans, historyDir)
 		if len(missing) > 0 {
 			fmt.Printf("当日无有效报价，未参与当天排名：%s\n", strings.Join(missing, ","))
 		}
@@ -78,35 +128,9 @@ func Run() {
 			fmt.Println("风格信号不可用：", err)
 			os.Exit(1)
 		}
-		label := "方案1（21日）"
-		if signal.Style == "multi" {
-			label = "方案2（10/21/40日）"
-		}
-		fmt.Printf("沪深300 %s，风控日 %s，距MA20 %+.2f%%，选用 %s。\n", signal.MarketTrend, signal.MarketDate, 100*signal.PriceVsMA20, label)
-		fmt.Printf("前日可买首选 %s，当日可买首选 %s。%s。\n", signal.PreviousLeader, signal.Leader, signal.Reason)
-		if signal.Target == "" {
-			fmt.Println("目标为空仓。")
-		} else if !signal.KeepAllocation {
-			fmt.Printf("目标 %s %s，仓位上限 %.0f%%。\n", signal.Target, signal.Name, 100*signal.Cap)
-		}
-		if !*skipReport {
-			data, err := json.MarshalIndent(struct {
-				Rule          string
-				Signal        agent.StyleSignal
-				MissingQuotes []string
-			}{*styleRule, signal, missing}, "", "  ")
-			if err == nil {
-				err = os.MkdirAll(*reportDir, 0755)
-			}
-			path := filepath.Join(*reportDir, "momentum-style-"+*styleRule+"-"+now.Format("20060102-150405")+".json")
-			if err == nil {
-				err = os.WriteFile(path, data, 0644)
-			}
-			if err != nil {
-				fmt.Println("保存风格信号失败：", err)
-				os.Exit(1)
-			}
-			fmt.Println("风格信号已保存", path)
+		if err := outputStylePreview(*reportDir, *styleRule, now, plans, signals, missing, trial, *skipReport); err != nil {
+			fmt.Fprintln(os.Stderr, "保存风格信号失败", err)
+			os.Exit(1)
 		}
 		return
 	}
@@ -150,6 +174,17 @@ func Run() {
 		asOf = time.Date(asOf.Year(), asOf.Month(), asOf.Day(), hm.Hour(), hm.Minute(), 0, 0, asOf.Location())
 	}
 
+	plan, source, err := livePool(*poolFile, *reportDir, now)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println("候选池", plan.Label(), source)
+	trial := *poolFile != ""
+	if trial {
+		*reportDir = filepath.Join(*reportDir, "pool-tests", plan.ID())
+	}
+	holds := parseCurrentHolds(*currentHold)
 	cfg := config.Load()
 	if closePreview {
 		fmt.Println("=== A 股 ETF 尾盘多 Agent 决策（当日执行） ===")
@@ -178,16 +213,23 @@ func Run() {
 
 	var pipe *orchestrator.Pipeline
 	var closeDS *datasource.ClosePreviewDataSource
-	var err error
+	var prior agent.RotationPool
 	if closePreview {
 		baseDS := datasource.NewEastMoneyDataSource()
 		closeDS, err = datasource.NewClosePreviewDataSource(baseDS)
 		if err == nil {
-			snap, missing := loadStyleSnapshot(ctx, closeDS, *regimePolicy)
+			snap, missing := loadStyleSnapshot(ctx, closeDS, *regimePolicy, []config.ETFPool{plan}, holds)
 			if len(missing) > 0 {
 				fmt.Println("当日无有效快照：", strings.Join(missing, ","))
 			}
-			pipe, err = orchestrator.NewPipelineWithDataSource(cfg, dailyCloseSnapshot{snap, closeDS})
+			if bars := snap.bars["510300"]; len(bars) < 2 {
+				err = fmt.Errorf("缺少当天沪深300尾盘快照或上一交易日行情")
+			} else if !trial {
+				prior, err = priorLivePool(*reportDir, bars[len(bars)-2].Date, plan.ETFs)
+			}
+			if err == nil {
+				pipe, err = orchestrator.NewPipelineWithDataSource(cfg, dailyCloseSnapshot{snap, closeDS})
+			}
 		}
 	} else {
 		pipe, err = orchestrator.NewPipeline(cfg)
@@ -197,17 +239,24 @@ func Run() {
 		os.Exit(1)
 	}
 	pipe.Screener.AsOf = asOf
+	pipe.Screener.Rotation.Pool = plan.ETFs
+	pipe.Screener.PriorPool = prior
 	pipe.Regime.Policy = *regimePolicy
 	if *styleRule != "" {
 		pipe.MomentumRule = *styleRule
 	}
-	holds := parseCurrentHolds(*currentHold)
 	pipe.CurrentHolds = holds
 
 	state, err := pipe.Run(ctx)
 	if err != nil {
 		fmt.Println("pipeline error:", err)
 		os.Exit(1)
+	}
+	state.PoolLabel = plan.Label()
+	if trial {
+		state.PoolLabel = "试验 · " + state.PoolLabel
+	} else if source != config.DefaultPoolFile {
+		state.PoolLabel = "沿用本机上次有效名单 · " + state.PoolLabel
 	}
 	if closePreview {
 		if err := closeDS.ValidateSnapshot(time.Now()); err != nil {
@@ -308,6 +357,12 @@ func Run() {
 		if err != nil {
 			fmt.Println("write report error:", err)
 		} else {
+			if closePreview && !trial {
+				if err := plan.Save(historyPath(*reportDir, now.Format(time.DateOnly))); err != nil {
+					fmt.Fprintln(os.Stderr, "正式候选池归档失败", err)
+					os.Exit(1)
+				}
+			}
 			fmt.Println()
 			fmt.Println("📄 HTML 报告已生成（同时保留 Markdown / JSON）:", path)
 		}

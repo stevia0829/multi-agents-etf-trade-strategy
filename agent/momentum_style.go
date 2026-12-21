@@ -47,9 +47,10 @@ func (r styleRanking) leader() string {
 	return ""
 }
 
-func rankStyle(ctx context.Context, ds datasource.ETFDataSource, asOf time.Time, style string, regime *RegimeAgent, market *types.RegimeAnalysis) (styleRanking, error) {
+func (pool RotationPool) rankStyle(ctx context.Context, ds datasource.ETFDataSource, asOf time.Time, style string, regime *RegimeAgent, market *types.RegimeAnalysis) (styleRanking, error) {
 	s := NewScreenerAgent(ds)
 	s.AsOf = asOf
+	s.Rotation.Pool = pool
 	s.Rotation.Params.MinHistoryBars = 60
 	s.Rotation.Params.setMomentumStyle(style)
 	scr, err := s.Run(ctx)
@@ -64,6 +65,11 @@ func rankStyle(ctx context.Context, ds datasource.ETFDataSource, asOf time.Time,
 // EvaluateStyleSignal 使用所选方案在相邻两日的独立排名；切换日不会拼接两个方案的第一名。
 // asOf 为零时使用实时尾盘数据源；previousClose 为前一交易日收盘后的历史锚点，零值表示无确认历史。
 func EvaluateStyleSignal(ctx context.Context, ds datasource.ETFDataSource, rule string, day, asOf, previousClose time.Time, held string) (StyleSignal, error) {
+	return Strategy3Pool.EvaluateStyleSignal(ctx, ds, rule, day, asOf, previousClose, held, Strategy3Pool)
+}
+
+// EvaluateStyleSignal 切换候选池时按前一日实际生效的名单回看，防止新入池标的提前一天获得确认。
+func (pool RotationPool) EvaluateStyleSignal(ctx context.Context, ds datasource.ETFDataSource, rule string, day, asOf, previousClose time.Time, held string, priorPool RotationPool) (StyleSignal, error) {
 	r := NewRegimeAgent(ds)
 	r.Policy = RegimeDefensive
 	r.AsOf = asOf
@@ -87,14 +93,14 @@ func EvaluateStyleSignal(ctx context.Context, ds datasource.ETFDataSource, rule 
 	if market.AsOfDate != expectedMarketDate {
 		return result, fmt.Errorf("沪深300风控日 %s 与预期 %s 不匹配", market.AsOfDate, expectedMarketDate)
 	}
-	today, err := rankStyle(ctx, ds, asOf, style, r, market)
+	today, err := pool.rankStyle(ctx, ds, asOf, style, r, market)
 	if err != nil {
 		return result, err
 	}
-	return confirmStyle(ctx, ds, r, today, result, previousClose, held)
+	return priorPool.confirmStyle(ctx, ds, r, today, result, previousClose, held)
 }
 
-func confirmStyle(ctx context.Context, ds datasource.ETFDataSource, regime *RegimeAgent, today styleRanking, result StyleSignal, previousClose time.Time, held string) (StyleSignal, error) {
+func (pool RotationPool) confirmStyle(ctx context.Context, ds datasource.ETFDataSource, regime *RegimeAgent, today styleRanking, result StyleSignal, previousClose time.Time, held string) (StyleSignal, error) {
 	if !previousClose.IsZero() {
 		if previousClose.Format("2006-01-02") >= result.SignalDate {
 			return result, fmt.Errorf("两日确认需要前一交易日")
@@ -108,7 +114,7 @@ func confirmStyle(ctx context.Context, ds datasource.ETFDataSource, regime *Regi
 		if prevMarket.AsOfDate != previousClose.Format("2006-01-02") {
 			return result, fmt.Errorf("前日沪深300行情缺失")
 		}
-		prior, err := rankStyle(ctx, ds, previousClose, result.Style, &priorRegime, prevMarket)
+		prior, err := pool.rankStyle(ctx, ds, previousClose, result.Style, &priorRegime, prevMarket)
 		if err != nil {
 			return result, err
 		}
@@ -220,6 +226,10 @@ func ConfirmDailyRanking(ctx context.Context, s *ScreenerAgent, r *RegimeAgent, 
 	if err != nil {
 		return nil, err
 	}
-	confirmed, err := confirmStyle(ctx, s.DS, r, ranking, result, prior, held)
+	priorPool := s.PriorPool
+	if priorPool == nil {
+		priorPool = s.Rotation.Pool
+	}
+	confirmed, err := priorPool.confirmStyle(ctx, s.DS, r, ranking, result, prior, held)
 	return &confirmed, err
 }

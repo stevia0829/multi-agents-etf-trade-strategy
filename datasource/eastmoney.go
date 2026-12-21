@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -372,6 +373,17 @@ func (e *EastMoneyDataSource) fetchTencentKLine(code string, days int, asOf time
 
 // fetchEastMoneyKLine 备用源：EastMoney 历史 K 线接口（部分网络环境会返回空 body）
 func (e *EastMoneyDataSource) fetchEastMoneyKLine(code string, days int, asOf time.Time) []types.KLine {
+	return e.eastMoneyHistory(code, days, asOf, nil)
+}
+
+// DailyAmounts 复用历史日线的成交额字段，单位元。成交量乘前复权收盘价不能还原日成交额。
+func (e *EastMoneyDataSource) DailyAmounts(code string, days int, asOf time.Time) map[string]float64 {
+	amounts := make(map[string]float64)
+	e.eastMoneyHistory(code, days, asOf, amounts)
+	return amounts
+}
+
+func (e *EastMoneyDataSource) eastMoneyHistory(code string, days int, asOf time.Time, amounts map[string]float64) []types.KLine {
 	secid := "1." + code
 	if strings.HasPrefix(code, "15") || strings.HasPrefix(code, "16") {
 		secid = "0." + code
@@ -389,13 +401,20 @@ func (e *EastMoneyDataSource) fetchEastMoneyKLine(code string, days int, asOf ti
 		return nil
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil
+	}
 	var raw struct {
 		Data struct {
+			Code   string   `json:"code"`
 			Klines []string `json:"klines"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(body, &raw); err != nil || (amounts != nil && raw.Data.Code != code) {
 		return nil
 	}
 	klines := make([]types.KLine, 0, len(raw.Data.Klines))
@@ -409,6 +428,11 @@ func (e *EastMoneyDataSource) fetchEastMoneyKLine(code string, days int, asOf ti
 		// 跳过日期解析失败或无效收盘的脏 bar（同腾讯源，Close=0 会污染指标与回测）。
 		if errTime != nil || closePx <= 0 {
 			continue
+		}
+		if amounts != nil && len(parts) >= 7 && (asOf.IsZero() || parts[0] <= asOf.Format(time.DateOnly)) {
+			if v, err := strconv.ParseFloat(parts[6], 64); err == nil && v >= 0 {
+				amounts[parts[0]] = v
+			}
 		}
 		klines = append(klines, types.KLine{
 			Date:   t,

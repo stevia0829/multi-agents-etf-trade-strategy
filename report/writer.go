@@ -61,6 +61,9 @@ func BuildMarkdown(s *types.AgentState, now time.Time) string {
 	}
 	b.WriteString(fmt.Sprintf("- 生成时间: `%s`\n", now.Format("2006-01-02 15:04:05")))
 	b.WriteString(fmt.Sprintf("- HTML 阅读版: [打开报告](etf-report-%s.html)\n", now.Format("20060102-150405")))
+	if s.PoolLabel != "" {
+		fmt.Fprintf(&b, "- 候选池 %s\n", s.PoolLabel)
+	}
 	if s.Screener != nil && !s.Screener.AsOfDate.IsZero() {
 		b.WriteString(fmt.Sprintf("- 行情基准日: `%s`\n", s.Screener.AsOfDate.Format("2006-01-02")))
 	}

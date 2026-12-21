@@ -1,5 +1,7 @@
 # ETF 动量轮动策略
 
+当前日常入口为交易日尾盘 `TZ=Asia/Shanghai go run . --mode close-preview`。正式名单读取 [config/etf_pool.json](../config/etf_pool.json)，可用 `go run . --mode pool-check` 离线核对。新名单由本地回测导出，用户选择后才替换和推送，服务器由用户更新。详见[本地选池与尾盘验证](../docs/ETF候选池月度复核SOP.md)。
+
 A 股 ETF 开盘前多 Agent 分析系统。基于 [eino](https://github.com/cloudwego/eino) multi-agent 编排思想构建：以"21 日加权动量轮动"作为核心打分器，叠加技术面、消息面、宏观、资金面、跨境联动 5 路 Agent，并通过 MemoryAgent 注入长期记忆；最后由 FinalAgent 模拟一场"投资委员会"加权融合，输出**次日开盘前的交易决策**（标的 / 入场价 / 止损 / 止盈 / 仓位上限），并从 Top5 中精选 1~2 支推荐买入。
 
 LLM 统一走 **OpenAI 兼容协议**，默认用 **DeepSeek (deepseek-chat)**，但**模型可任意替换**——内置 DeepSeek / Moonshot / 豆包 / 通义 / OpenAI 及 `custom`（任意自建网关）6 类 provider，无需改代码，一个环境变量即可切换主模型与备链；并具备**主备模型 + 静态 JSON 兜底**的三级降级能力，离线 / 网络故障也能跑出规则版决策。
@@ -523,14 +525,14 @@ go run . --mode=backtest --bt-start=2026-01-01 --bt-end=2026-06-09 --bt-variant=
 如需绕过根目录诊断脚本、直接验证当前主池的聚宽原版21日轮动，可使用独立工具：
 
 ```bash
-# 对齐实时 advice：ETF 上市后具备21日数据即可参与
+# 复现旧机械轮动，不额外要求 60 根日线
 go run ./cmd/rotation-backtest --start=2024-01-01 --end=2026-07-15 --min-history=0
 
 # 长样本可信性对照：至少60根日K后才允许进入排名
 go run ./cmd/rotation-backtest --start=2024-01-01 --end=2026-07-15 --min-history=60
 ```
 
-工具读取当前 `Strategy3Pool`（目前回退为聚宽原版62只）、使用单21日聚宽权重公式、激进过热过滤和机械Top1满仓轮动，同时输出 Markdown 与 JSON。默认按T日收盘信号、T+1开盘成交；`--next-open=false` 仅用于复现旧收盘口径。
+机械轮动对照固定使用原始 62 只 `Strategy3Pool`，使用单 21 日聚宽权重公式、激进过热过滤和机械 Top1 满仓轮动，同时输出 Markdown 与 JSON。默认按 T 日收盘信号、T+1 开盘成交。`--next-open=false` 仅用于复现旧收盘口径。正式候选池变更不会改变这条基线。
 
 输出 Markdown 报告含 12+ 个风险/基准/费率指标：胜率、Sharpe、Sortino、Calmar、Profit Factor、最大回撤、年化收益、Alpha vs 510300 等。完整指标定义见 [docs/CHANGELOG-strategy.md#p0-3-回测引擎补齐风险基准费率指标](../docs/CHANGELOG-strategy.md)。
 
@@ -538,6 +540,12 @@ go run ./cmd/rotation-backtest --start=2024-01-01 --end=2026-07-15 --min-history
 样本=39 实际建仓=39 胜率=41.03% 平均加权收益=+0.79% Sharpe=0.96
 📄 回测报告已生成: report/backtest-v3-20260609-170937.md
 ```
+
+验证现行两日确认规则时，使用 `go run ./cmd/rotation-backtest --style-compare --pool a-share`，读取结果中的 `weak-ma20`。默认以当日收盘做风控，追加 `--style-prev-regime` 可复核上次报告的前一日风控口径。候选池默认 `base`（62 只），可单独测试 `broad`（68 只）、`industry`（72 只）、`a-share`（78 只）或 `watch80`（旧观察池）。`star50` 和 `a-share-star50` 用于单独核验重复科创 50 指数的影响。首轮扩池结果见[策略改动记录](../docs/CHANGELOG-strategy.md)。
+
+每月从项目根目录运行 `go run ./cmd/rotation-backtest --pool-review last-month`，按上月末近三年行情对照原池、同指数去重、补方向和季度动态四组。结果与名单写入 `report/pool-review/YYYY-MM-DD/`。所有扩池实验均不改动日报。详见[候选池月度复核 SOP](../docs/ETF候选池月度复核SOP.md)和[策略改动记录](../docs/CHANGELOG-strategy.md)。
+
+以 `--mode style-preview --style-rule weak-ma20 --compare-pools report/pool-review/2026-12-18` 在同一轮报价上试验四组。也可在 `style-preview` 或 `close-preview` 下指定 `--pool-file report/pool-review/2026-12-18/pool-B.json` 试验一组。只读名单，试验结果与正式报告隔离。仅纯量化入口不调用大模型。自定义固定名单回测可用 `go run ./cmd/rotation-backtest --style-compare --style-prev-regime --pool-file config/etf_pool.json --start 2023-12-18 --end 2026-12-18`，不把固定名单结果当成过去的动态调仓业绩。
 
 ---
 

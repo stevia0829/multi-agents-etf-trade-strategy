@@ -9,14 +9,31 @@
 
 ## 服务器运行 14:55 风格切换信号
 
+**正式候选池在 [config/etf_pool.json](config/etf_pool.json)。** 本地月度回测导出四份候选名单，由你选择。确认后在本地替换正式文件、验证并推送，再由你决定服务器何时拉取。服务器每天尾盘读取正式文件，不运行月度筛选，不自动采用回测收益最高的组。
+
 在服务器现有仓库的 `main` 分支、项目根目录执行。构建环境需要 Go 1.21 或以上版本。
 
 ```sh
 git pull --ff-only origin main
 mkdir -p bin
 go build -trimpath -o bin/etf-strategy .
-./bin/etf-strategy --help
+./bin/etf-strategy --mode pool-check
 ```
+
+首次部署这版程序需要重新构建。以后若仅更新 JSON，服务器拉取后用 `./bin/etf-strategy --mode pool-check` 核对组名、数量和版本摘要，下一次尾盘运行就会读到新名单。既有定时命令可保持不变，工作目录须为仓库根目录。保留服务器的 `report/pool-history/`，两日确认会读取前一交易日实际使用的名单。
+
+### 本地复核和尾盘试验
+
+月度任务在本机运行 `go run ./cmd/rotation-backtest --pool-review last-month`。下例在交易日尾盘用同一轮报价比较四组，仅运行量化逻辑，试验结果单独保存在 `report/pool-tests/`。将示例日期替换为本地已生成的复核目录日期，回测快照和试验结果不随 Git 发布。
+
+```sh
+TZ=Asia/Shanghai go run . --mode style-preview --style-rule weak-ma20 \
+  --compare-pools report/pool-review/2026-12-18
+```
+
+选池、发布和回退详见[候选池月度复核 SOP](docs/ETF候选池月度复核SOP.md)。
+
+### 日常尾盘命令
 
 在交易日 14:55 生成综合日报，运行 `TZ=Asia/Shanghai ./bin/etf-strategy --mode close-preview`。盘前 `advice` 与尾盘 `close-preview` 默认使用 `weak-ma20`。新买或换入要求同一 ETF 在同一方案下连续两个交易日都是风控合格首选，且信号价高于昨收。量化规则先确定目标和仓位上限，消息面、技术面和资金面只在此范围内评审。报告中的 `quant_signal` 保存两日首选、目标、上限和确认依据。传入实际持仓 `--current-hold 六位代码` 后，报告也会判断续持或退出。`--style-rule single` 可固定 21 日评分，两日确认继续生效。
 

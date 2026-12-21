@@ -206,6 +206,7 @@ const reportHTML = `<!doctype html>
 </style></head><body><main class="page">
 <header class="top"><div><div class="eyebrow">ETF STRATEGY / DAILY BRIEF</div><h1>{{.Title}}</h1><div class="meta">行情基准日 {{if .AsOf}}{{.AsOf}}{{else}}待确认{{end}} · 生成于 {{.Generated}}</div></div><nav class="links"><a href="{{.BaseName}}.md" download>Markdown</a><a href="{{.BaseName}}.json" download>结构化数据</a></nav></header>
 {{with .State.Screener}}{{with .MomentumBasis}}<p class="small">动量评分依据：{{.}}</p>{{end}}{{end}}
+{{with .State.PoolLabel}}<p>候选池 {{.}}</p>{{end}}
 {{with .State.Quant}}<p>量化信号日 {{.SignalDate}} · 前日首选 {{if .PreviousLeader}}{{.PreviousLeader}}{{else}}无{{end}} · 本日首选 {{if .Leader}}{{.Leader}}{{else}}无{{end}} · {{.Reason}}</p>{{end}}
 {{if eq .State.RunMode "close-preview"}}<div class="notice">尾盘预估 · {{if .DataTime}}行情最早时间 {{.DataTime}}。{{end}}当天日K尚未收盘，实时价覆盖临时收盘价，成交量按中性处理。此页不是正式收盘确认。</div>{{end}}
 <section class="hero"><div class="card decision"><span class="pill">{{if eq .Final.Recommendation "avoid"}}先看风险，再看机会{{else}}规则结论 · 执行前复核{{end}}</span><h2>{{label .Final.Recommendation}}</h2><p>{{.Action}}</p><div class="statrow"><div><span class="meta">综合加权分</span><div class="big">{{num .Final.OverallScore}}<span style="font-size:14px"> / 100</span></div></div><div><span class="meta">策略仓位上限</span><div class="big">{{if and .State.Quant .State.Quant.KeepAllocation}}维持原仓{{else}}{{pct .Final.PositionCap}}{{end}}</div></div></div><p class="subscore">基础建议：{{label .Final.BaseRecommendation}} → 风险过滤后：{{label .Final.Recommendation}}</p></div>

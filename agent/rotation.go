@@ -12,12 +12,22 @@ import (
 	"github.com/multi-agents-etf-trade-strategy/types"
 )
 
-// Strategy3Pool 来源于 strategy.py 中 g.etf_pool_3，覆盖
+// PoolEntry 保存候选基金的代码、名称及风控分组使用的板块。
+type PoolEntry struct {
+	Code   string `json:"code"`
+	Name   string `json:"name"`
+	Sector string `json:"sector"`
+}
+
+// RotationPool 按固定次序提供排名标的，回测可独立指定候选池。
+type RotationPool []PoolEntry
+
+// Strategy3Pool 固定为历史 A 组，供回测对照。正式日报由入口注入配置文件中的名单。
+// 来源于 strategy.py 中 g.etf_pool_3，覆盖
 // 黄金/白银/原油/海外指数/恒生/科技/新能源/军工/消费/医药等 60+ 标的。
 // Code 使用东财风格的 6 位代码（去掉 .XSHE/.XSHG 后缀）。
-var Strategy3Pool = []struct {
-	Code, Name, Sector string
-}{
+// 旧观察池移至 cmd/rotation-backtest 的 watch80 对照组，不参与默认排名。
+var Strategy3Pool = RotationPool{
 	{"518880", "黄金ETF华安", "贵金属"},
 	{"161226", "国投白银LOF", "贵金属"},
 	{"501018", "南方原油LOF", "能源"},
@@ -80,29 +90,6 @@ var Strategy3Pool = []struct {
 	{"512800", "银行ETF华宝", "金融"},
 	{"510880", "红利ETF华泰柏瑞", "宽基"},
 	{"511090", "30年国债ETF鹏扬", "债券"},
-
-	// === 观察池（2026-07-16 暂停参与排名）===
-	// 2024-01~2026-07 聚宽同口径 A/B：62只原池累计收益/Sharpe/MDD 均优于扩充80只。
-	// 激进过热过滤下，新增标的可能触发全局过热分支并挤出正常候选；在完成上市成熟期、
-	// 流动性、同指数去重和逐组增量回测前，先保留代码但不加入 Strategy3Pool。
-	// {"588000", "科创50ETF华夏", "宽基"},
-	// {"159949", "创业板50ETF华安", "宽基"},
-	// {"560610", "A500ETF招商", "宽基"},
-	// {"159338", "中证A500ETF国泰", "宽基"},
-	// {"512170", "医疗ETF华宝", "医药"},
-	// {"159770", "机器人ETF天弘", "科技"},
-	// {"159892", "恒生医药ETF华夏", "港股"},
-	// {"513880", "日经225ETF华安", "海外"},
-	// {"159509", "纳指科技ETF景顺", "海外"},
-	// {"515000", "科技ETF华宝", "科技"},
-	// {"515650", "消费50ETF富国", "消费"},
-	// {"159996", "家电ETF国泰", "消费"},
-	// {"515260", "电子ETF华宝", "科技"},
-	// {"515700", "新能源车ETF平安", "新能源"},
-	// {"515030", "新能源车ETF华夏", "新能源"},
-	// {"159792", "港股通互联网ETF富国", "港股"},
-	// {"588200", "科创芯片ETF嘉实", "科技"},
-	// {"588160", "科创新材料ETF南方", "材料"},
 }
 
 // RotationParams 对应 strategy.py 中的策略 3 参数。
@@ -369,6 +356,7 @@ func composeHoldSuggestion(a *types.HoldAdvice, best types.ScoredETF) string {
 type RotationAgent struct {
 	DS     datasource.ETFDataSource
 	Params RotationParams
+	Pool   RotationPool // 未指定时保留历史基线，正式日报显式传入候选池。
 	// AsOf 指定基准日期；为零值时取当天最新行情。
 	AsOf time.Time
 }
@@ -391,7 +379,11 @@ func (a *RotationAgent) Rank(ctx context.Context) ([]RotationCandidate, error) {
 		p = DefaultRotationParams()
 	}
 
-	candidates := make([]RotationCandidate, 0, len(Strategy3Pool))
+	pool := a.Pool
+	if pool == nil {
+		pool = Strategy3Pool
+	}
+	candidates := make([]RotationCandidate, 0, len(pool))
 	hasOverMax := false
 
 	// ── P1 Regime-aware 闸门 ────────────────────────────────────────
@@ -441,7 +433,7 @@ func (a *RotationAgent) Rank(ctx context.Context) ([]RotationCandidate, error) {
 		}
 	}
 
-	for _, e := range Strategy3Pool {
+	for _, e := range pool {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
