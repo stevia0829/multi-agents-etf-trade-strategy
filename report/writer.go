@@ -147,9 +147,9 @@ func writeTargetSummary(b *strings.Builder, s *types.AgentState) {
 		b.WriteString("| 名称 | 代码 | 板块 | 现价 | IOPV | 溢价率 | 量化分 |\n|---|---|---|---|---|---|---|\n")
 		b.WriteString(fmt.Sprintf("| **%s** | `%s` | %s | %.3f | %.4f | %s | %.2f |\n\n",
 			best.ETF.Name, best.ETF.Code, best.ETF.Sector, best.ETF.Price,
-			best.ETF.IOPV, formatPremium(best.ETF.PremiumPct), best.Score))
-		if note := premiumCallout(best.ETF.PremiumPct); note != "" {
-			b.WriteString("> " + note + "\n\n")
+			best.ETF.IOPV, formatPremium(best), best.Score))
+		if s.Final == nil {
+			b.WriteString("> " + agent.PremiumNote(best) + "\n\n")
 		}
 	} else {
 		b.WriteString("| 名称 | 代码 | 板块 | 现价 | 量化分 |\n|---|---|---|---|---|\n")
@@ -162,9 +162,9 @@ func writeTargetSummary(b *strings.Builder, s *types.AgentState) {
 }
 
 // formatPremium 把溢价率渲染为带风险图标的文本，例如 "+1.62% ⚠️"。
-func formatPremium(p float64) string {
+func formatPremium(e types.ScoredETF) string {
 	icon := ""
-	switch agent.PremiumRiskLabel(p) {
+	switch agent.ETFPremiumRisk(e) {
 	case "high":
 		icon = " 🚨高溢价"
 	case "elevated":
@@ -172,23 +172,7 @@ func formatPremium(p float64) string {
 	case "discount":
 		icon = " 💎折价"
 	}
-	return fmt.Sprintf("%+.2f%%%s", p*100, icon)
-}
-
-// premiumCallout 返回溢价率风险提示行；正常 / 折价时返回空字符串。
-func premiumCallout(p float64) string {
-	switch agent.PremiumRiskLabel(p) {
-	case "high":
-		return fmt.Sprintf("🚨 **高溢价警告**：当前溢价率 %+.2f%% ≥ %.1f%%，场内资金对该 ETF 追捧严重，回归净值的下行风险显著。recommendation 已强制降档至 hold；如确需介入，建议等待溢价回落至 +1.5%% 以下再入场。",
-			p*100, agent.PremiumDowngradeThreshold*100)
-	case "elevated":
-		return fmt.Sprintf("⚠️ **溢价偏高**：当前溢价率 %+.2f%% ≥ %.1f%%，存在追高风险；建议轻仓 / 等回调，避免开盘冲高介入。",
-			p*100, agent.PremiumWarnThreshold*100)
-	case "discount":
-		return fmt.Sprintf("💎 **折价**：当前溢价率 %+.2f%%，场内价低于 IOPV，理论上有套利空间。",
-			p*100)
-	}
-	return ""
+	return fmt.Sprintf("%+.2f%%%s（%.2f%% 暂停新增）", e.ETF.PremiumPct*100, icon, agent.PremiumLimit(e)*100)
 }
 
 func writeTechnical(b *strings.Builder, t *types.TechnicalAnalysis) {
@@ -303,7 +287,7 @@ func writeScreener(b *strings.Builder, sc *types.ScreenerResult) {
 			}
 			premium := "—"
 			if e.ETF.IOPV > 0 {
-				premium = formatPremium(e.ETF.PremiumPct)
+				premium = formatPremium(e)
 			}
 			name := e.ETF.Name
 			if e.IsCurrentHold {

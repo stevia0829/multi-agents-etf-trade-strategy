@@ -38,6 +38,30 @@ func regimeBars(prices []float64) []types.KLine {
 	return bars
 }
 
+func TestRegimeCapPreservesMomentumStyleAndBuyPermission(t *testing.T) {
+	for _, tc := range []struct {
+		trend                        string
+		price, ma20, ma60, ma120, dd float64
+		score, cap                   float64
+		style, buy                   string
+	}{
+		{"bull", 105, 103, 101, 100, .02, 85, 1, "single", "buy"},
+		{"neutral_up", 102, 103, 101, 100, .03, 65, 1, "multi", "buy"},
+		{"neutral", 100, 100, 100, 100, 0, 50, 1, "single", "buy"},
+		{"neutral", 99, 102, 101, 100, .03, 50, 1, "multi", "buy"},
+		{"bear", 98, 98, 99, 100, .079, 35, .4, "multi", "hold"},
+		{"risk_off", 98, 98, 99, 100, .08, 22, 0, "multi", "avoid"},
+	} {
+		trend, score, cap := classifyRegime(tc.price, tc.ma20, tc.ma60, tc.ma120, tc.dd)
+		r := &types.RegimeAnalysis{Trend: trend, PriceVsMA20: diffPct(tc.price, tc.ma20), PositionCap: cap}
+		style, err := MomentumStyle("weak-ma20", r)
+		buy := CapRecommendation("buy", r)
+		if err != nil || trend != tc.trend || score != tc.score || cap != tc.cap || style != tc.style || buy != tc.buy {
+			t.Errorf("预期 %+v，实际趋势 %s，评分 %g，上限 %g，动量 %s，买入许可 %s，错误 %v", tc, trend, score, cap, style, buy, err)
+		}
+	}
+}
+
 func TestRegimeBenchmarkKeepsEquitySectorsAndExistingHoldingsCorrect(t *testing.T) {
 	for _, tc := range []struct{ code, sector, want string }{
 		{"515220", "能源", "510300"}, {"159865", "农产品", "510300"},

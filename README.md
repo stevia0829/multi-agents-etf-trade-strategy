@@ -35,6 +35,8 @@ TZ=Asia/Shanghai go run . --mode style-preview --style-rule weak-ma20 \
 
 ### 日常尾盘命令
 
+非弱市（强势、中性偏多、中性）的策略仓位上限统一为 100%。这三档仍各自评分，弱市保护、两日确认和分品种溢价限制继续生效。最终评审可降低仓位或不买入。更新程序需重新构建，已有 `--style-rule weak-ma20 --regime-policy asset_defensive` 参数可继续使用。
+
 在交易日 14:55 生成综合日报，运行 `TZ=Asia/Shanghai ./bin/etf-strategy --mode close-preview`。盘前 `advice` 与尾盘 `close-preview` 默认使用 `weak-ma20`。新买或换入要求同一 ETF 在同一方案下连续两个交易日都是风控合格首选，且信号价高于昨收。量化规则先确定目标和仓位上限，消息面、技术面和资金面只在此范围内评审。报告中的 `quant_signal` 保存两日首选、目标、上限和确认依据。传入实际持仓 `--current-hold 六位代码` 后，报告也会判断续持或退出。`--style-rule single` 可固定 21 日评分，两日确认继续生效。
 
 若要单独查看纯量化信号，可自行选择运行时刻。若按尾盘策略执行，可在交易日北京时间 14:55 运行下面的命令。预览使用运行当时的报价；休市后报价过期时，程序会提示信号不可用。若已有一只 ETF 持仓，追加 `--current-hold 六位代码`。已有定时任务时，将其命令指向构建好的二进制，并确认调度器自身使用上海时区。

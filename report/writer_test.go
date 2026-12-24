@@ -123,3 +123,25 @@ func TestWriter_Save(t *testing.T) {
 		}
 	}
 }
+
+func TestPremiumRuleInReports(t *testing.T) {
+	state := mkState()
+	e := &state.Screener.Top5[0]
+	e.ETF.Code, e.ETF.IOPV, e.ETF.PremiumPct = "513100", 1, .04
+	e.PremiumRule = &types.PremiumRule{Limit: .045, AsOf: "2026-12-18"}
+	state.Screener.Best = *e
+	now := time.Now()
+	html, err := BuildHTML(state, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range []string{html, BuildMarkdown(state, now)} {
+		if !strings.Contains(doc, "4.50% 暂停新增") || !strings.Contains(doc, "偏高") || strings.Contains(doc, "高溢价警告") {
+			t.Fatal("报告的预警等级或阈值与实际不一致")
+		}
+	}
+	e.ETF.Code = "510300"
+	if !strings.Contains(formatPremium(*e), "高溢价") || !strings.Contains(formatPremium(*e), "3.00% 暂停新增") {
+		t.Fatal(formatPremium(*e))
+	}
+}

@@ -33,6 +33,8 @@ type ScreenerAgent struct {
 	CurrentHolds []string
 	// PriorPool 为前一交易日实际使用的候选池。未指定时，两日使用同一份名单。
 	PriorPool RotationPool
+	// PremiumHistory 由正式日报注入，空历史使用固定阈值。仅影响实时决策，不改变动量排名。
+	PremiumHistory []datasource.PremiumSample
 
 	Rotation *RotationAgent
 }
@@ -62,7 +64,7 @@ func (a *ScreenerAgent) RunWithMomentumRule(ctx context.Context, rule string, ma
 		}
 	}
 	a.Rotation.Params.setMomentumStyle(style)
-	scr, err := a.Run(ctx)
+	scr, err := a.run(ctx, market)
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +87,10 @@ func (a *ScreenerAgent) RunWithMomentumRule(ctx context.Context, rule string, ma
 //  3. 将原始 score 归一化为 0~100 综合分
 //  4. 取 TopN 并标注最佳标的
 func (a *ScreenerAgent) Run(ctx context.Context) (*types.ScreenerResult, error) {
+	return a.run(ctx, nil)
+}
+
+func (a *ScreenerAgent) run(ctx context.Context, market *types.RegimeAnalysis) (*types.ScreenerResult, error) {
 	// 同步 AsOf / 持仓豁免给 RotationAgent
 	a.Rotation.AsOf = a.AsOf
 	a.Rotation.Params.MustIncludeCodes = a.CurrentHolds
@@ -182,11 +188,12 @@ func (a *ScreenerAgent) Run(ctx context.Context) (*types.ScreenerResult, error) 
 		if rq, ok := a.DS.(datasource.RealtimeQuoter); ok {
 			for i := range top {
 				q, err := rq.FetchRealtimeQuote(top[i].ETF.Code)
-				if err != nil || q.IOPV <= 0 {
+				if err != nil || !validPremiumQuote(q) {
 					continue
 				}
 				top[i].ETF.IOPV = q.IOPV
 				top[i].ETF.PremiumPct = q.PremiumPct()
+				top[i].PremiumRule = a.quotePremiumRule(top[i].ETF, q, market, time.Now())
 				if top[i].Indicators == nil {
 					top[i].Indicators = map[string]float64{}
 				}
@@ -317,35 +324,41 @@ func isInSet(set map[string]struct{}, key string) bool {
 	return ok
 }
 
-// 折溢价反向因子阈值（P3-3）：
-//   - PremiumPct ≥ +1.5%：追高警告，Score × 0.95
-//   - PremiumPct ≥ +3.0%：严重过热，Score × 0.85
-//
-// 折价 / 正常溢价不做任何调整（不放大已经折价的标的，避免双重激励）。
+func validPremiumQuote(q datasource.RealtimeQuote) bool {
+	return q.Price > 0 && q.IOPV > 0 && !math.IsInf(q.Price, 0) && !math.IsInf(q.IOPV, 0) && !math.IsInf(q.PremiumPct(), 0)
+}
+
+func (a *ScreenerAgent) quotePremiumRule(e types.ETF, q datasource.RealtimeQuote, market *types.RegimeAnalysis, now time.Time) *types.PremiumRule {
+	if e.Code != NasdaqPremiumCode || a.PremiumHistory == nil {
+		return nil
+	}
+	trend := ""
+	if market != nil {
+		trend = market.Trend
+	}
+	day := q.Time.Format(time.DateOnly)
+	// 盘前允许上一交易日的收盘快照。报价与最后一根行情不一致时不放宽。
+	if q.Code != e.Code || q.Time.After(now) || now.Sub(q.Time) > 10*24*time.Hour ||
+		(market != nil && day < market.AsOfDate) ||
+		len(e.History) == 0 || e.History[len(e.History)-1].Date.Format(time.DateOnly) != day {
+		day = ""
+	}
+	return PremiumRuleFor(e.Code, trend, day, a.PremiumHistory)
+}
+
 const (
-	premiumPenaltyWarn     = 0.015
-	premiumPenaltyHigh     = 0.030
 	premiumPenaltyMultWarn = 0.95
 	premiumPenaltyMultHigh = 0.85
 )
 
-// applyPremiumPenalty 对 top 列表按 PremiumPct 做 Score 反向调整（in-place）。
-// 设计原则：
-//  1. 仅在 IOPV > 0 时生效（拿到了真实溢价才校准）；
-//  2. 与 CapByPremium 解耦：CapByPremium 是 final 决策层降档，不影响排名；
-//     这里直接修正排名，避免"top1 严重溢价、top2 折价"时仍买 top1。
-//  3. 调整幅度温和：-5% / -15%，不会让一个明显折价的弱动量标的反超强动量标的。
+// applyPremiumPenalty 与决策层共用溢价分档，修正展示分，不重排或改变两日确认。
 func applyPremiumPenalty(top []types.ScoredETF) {
 	for i := range top {
-		if top[i].ETF.IOPV <= 0 {
-			continue
-		}
-		prem := top[i].ETF.PremiumPct
 		mult := 1.0
-		switch {
-		case prem >= premiumPenaltyHigh:
+		switch ETFPremiumRisk(top[i]) {
+		case "high":
 			mult = premiumPenaltyMultHigh
-		case prem >= premiumPenaltyWarn:
+		case "elevated":
 			mult = premiumPenaltyMultWarn
 		}
 		if mult < 1.0 {

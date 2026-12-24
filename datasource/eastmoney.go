@@ -51,8 +51,9 @@ type RealtimeQuoter interface {
 type EastMoneyDataSource struct {
 	HTTPClient *http.Client
 
-	mu      sync.RWMutex
-	klCache map[string]klCacheEntry
+	mu         sync.RWMutex
+	klCache    map[string]klCacheEntry
+	lastQuotes map[string]RealtimeQuote
 }
 
 type klCacheEntry struct {
@@ -291,13 +292,27 @@ func (e *EastMoneyDataSource) FetchRealtimeQuote(code string) (RealtimeQuote, er
 		IOPV:      parseF(parts[78]),
 	}
 	// 字段 30 是 yyyyMMddHHmmss
-	if t, err := time.ParseInLocation("20060102150405", parts[30], time.Local); err == nil {
+	if t, err := time.ParseInLocation("20060102150405", parts[30], exchangeZone); err == nil {
 		q.Time = t
 	}
 	if q.Price <= 0 {
 		return q, fmt.Errorf("realtime %s: invalid price", code)
 	}
+	e.mu.Lock()
+	if e.lastQuotes == nil {
+		e.lastQuotes = make(map[string]RealtimeQuote)
+	}
+	e.lastQuotes[code] = q
+	e.mu.Unlock()
 	return q, nil
+}
+
+// LastQuote 仅供日报归档复用本轮报价，不替代交易时的时效校验。
+func (e *EastMoneyDataSource) LastQuote(code string) (RealtimeQuote, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	q, ok := e.lastQuotes[code]
+	return q, ok
 }
 
 // fetchTencentKLine 调用腾讯财经接口拉取前复权日 K 线。

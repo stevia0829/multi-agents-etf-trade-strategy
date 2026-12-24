@@ -32,11 +32,22 @@ type KLine struct {
 	IsPartial bool `json:"is_partial,omitempty"`
 }
 
+// PremiumRule 保存本次采用的阈值与可复核的历史依据，比例均为小数。
+type PremiumRule struct {
+	Limit     float64 `json:"limit"`
+	AsOf      string  `json:"as_of,omitempty"`
+	Median60  float64 `json:"median_60,omitempty"`
+	Median120 float64 `json:"median_120,omitempty"`
+	NAVCount  int     `json:"nav_count,omitempty"`
+	Fallback  string  `json:"fallback,omitempty"`
+}
+
 type ScoredETF struct {
-	ETF        ETF                `json:"etf"`
-	Score      float64            `json:"score"`
-	Indicators map[string]float64 `json:"indicators"`
-	Reason     string             `json:"reason"`
+	ETF         ETF                `json:"etf"`
+	PremiumRule *PremiumRule       `json:"premium_rule,omitempty"` // 为空时使用 A 股统一阈值
+	Score       float64            `json:"score"`
+	Indicators  map[string]float64 `json:"indicators"`
+	Reason      string             `json:"reason"`
 	// Action 是策略 3 推导的"持仓动作语义"：strong_buy / buy / hold_only / avoid。
 	// 完全无状态，由 T 日 / T-1 日 score + R² 决定。
 	Action string `json:"action,omitempty"`

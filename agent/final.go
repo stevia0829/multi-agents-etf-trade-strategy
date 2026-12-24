@@ -103,9 +103,9 @@ const finalSystemPrompt = `你是一名拥有 20 年实战经验的"首席投资
 - 映射： >=70 strong_buy / >=40 buy / >=25 hold / 否则 avoid
 - 当 regime.trend == "risk_off" 时强制 avoid（达利欧派一票否决）；
   regime.trend == "bear" 时降一档（strong_buy/buy → hold）
-- 当 target.premium_pct >= 0.03（+3%）时，strong_buy/buy 强制降为 hold；
-  当 +1.5%~+3% 时，strong_buy 降为 buy（巴菲特派一票否决追高：高溢价 = 场内追高，
-  IOPV 跟不上 → 回归净值的下行风险大）
+- 每只标的使用各自的 premium_limit 和 premium_risk。high 表示达到暂停新增线，strong_buy/buy 降为 hold。
+  elevated 表示达到 +1.5% 提醒线但未达到暂停新增线，strong_buy 降为 buy。
+  unknown 表示缺少有效 IOPV，请说明无法核实溢价，不要推断为平价。
 - 仓位上限不得超过 regime.position_cap（达利欧派的风险平价底线）
 
 【价格方案 — 利弗莫尔派给出】
@@ -204,15 +204,17 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 		"computed_overall_score":       weightedScore(st),
 		"computed_base_recommendation": RuleRecommend(weightedScore(st)),
 		"target": map[string]interface{}{
-			"code":         target.ETF.Code,
-			"name":         target.ETF.Name,
-			"sector":       target.ETF.Sector,
-			"price":        target.ETF.Price,
-			"iopv":         target.ETF.IOPV,
-			"premium_pct":  target.ETF.PremiumPct,
-			"premium_risk": PremiumRiskLabel(target.ETF.PremiumPct),
-			"score":        target.Score,
-			"indicators":   target.Indicators,
+			"code":          target.ETF.Code,
+			"name":          target.ETF.Name,
+			"sector":        target.ETF.Sector,
+			"price":         target.ETF.Price,
+			"iopv":          target.ETF.IOPV,
+			"premium_pct":   target.ETF.PremiumPct,
+			"premium_risk":  ETFPremiumRisk(target),
+			"premium_limit": PremiumLimit(target),
+			"premium_rule":  target.PremiumRule,
+			"score":         target.Score,
+			"indicators":    target.Indicators,
 		},
 		// Top5 候选清单（用于 LLM 在 picks 中比较 / 选择）
 		"quant_signal":      st.Quant,
@@ -242,8 +244,8 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 	}, "", "  ")
 	user := fmt.Sprintf("以下是 6 个子 Agent 的输入 + Top5 候选 + News/Tech 批量分析 + 板块自适应权重 + 因子相关性提示 + 长期记忆备忘，请输出最终决策（含 picks 1~2 支）：\n%s", string(payload))
 
+	// 解码模型输出时不共享候选里的溢价规则指针，目标与风险阈值始终由代码回填。
 	dec := &types.FinalDecision{
-		TargetETF:      target,
 		NewsAnalysis:   deref(st.News),
 		GlobalAnalysis: derefG(st.Global),
 		TechAnalysis:   derefT(st.Tech),
@@ -268,7 +270,7 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 	modelCap := dec.PositionCap
 	// 评分、阈值和宏观否决由代码统一执行，模型输出不能覆盖交易规则。
 	applyScoreAndRegime(dec, st)
-	if capped, note := CapByPremium(dec.Recommendation, target.ETF.PremiumPct); note != "" {
+	if capped, note := CapByETFPremium(dec.Recommendation, target); note != "" {
 		dec.Recommendation = capped
 		dec.DecisionNotes = append(dec.DecisionNotes, note)
 		if dec.Reasoning != "" {
@@ -348,7 +350,7 @@ func RuleBasedDecision(dec *types.FinalDecision, st *types.AgentState) {
 	dec.TargetETF = target
 	applyScoreAndRegime(dec, st)
 	premiumNote := ""
-	if capped, note := CapByPremium(dec.Recommendation, target.ETF.PremiumPct); note != "" {
+	if capped, note := CapByETFPremium(dec.Recommendation, target); note != "" {
 		dec.Recommendation = capped
 		premiumNote = note
 		dec.DecisionNotes = append(dec.DecisionNotes, note)
@@ -372,7 +374,7 @@ func RuleBasedDecision(dec *types.FinalDecision, st *types.AgentState) {
 	premiumDesc := ""
 	if target.ETF.IOPV > 0 {
 		premiumDesc = fmt.Sprintf(" · 溢价率%+.2f%%(%s)",
-			target.ETF.PremiumPct*100, PremiumRiskLabel(target.ETF.PremiumPct))
+			target.ETF.PremiumPct*100, ETFPremiumRisk(target))
 	}
 	dec.Reasoning = fmt.Sprintf(
 		"规则版决策（板块=%s 自适应权重 Q%.0f%%/T%.0f%%/N%.0f%%/G%.0f%%/R%.0f%%/F%.0f%%）：量化%.1f / 技术%.1f / 消息%.1f / 海外%.1f / 宏观%.1f / 资金%.1f → 综合 %.1f，建议 %s%s。仓位上限 %.0f%%。【因子相关性】%s",
@@ -491,7 +493,7 @@ func applyScoreAndRegime(dec *types.FinalDecision, st *types.AgentState) {
 	dec.BaseRecommendation = RuleRecommend(dec.OverallScore)
 	dec.Recommendation = CapRecommendation(dec.BaseRecommendation, st.Regime)
 	dec.PositionCap = positionCap(st.Regime)
-	dec.DecisionNotes = nil
+	dec.DecisionNotes = []string{PremiumNote(st.Screener.Best)}
 	if st.Regime != nil {
 		switch st.Regime.Trend {
 		case "risk_off":
@@ -1033,7 +1035,9 @@ func summarizeTop5(top []types.ScoredETF) []map[string]interface{} {
 			"sector":          e.ETF.Sector,
 			"price":           e.ETF.Price,
 			"premium_pct":     e.ETF.PremiumPct,
-			"premium_risk":    PremiumRiskLabel(e.ETF.PremiumPct),
+			"premium_risk":    ETFPremiumRisk(e),
+			"premium_limit":   PremiumLimit(e),
+			"premium_rule":    e.PremiumRule,
 			"score":           e.Score,
 			"action":          e.Action,
 			"action_desc":     e.ActionDesc,
@@ -1147,10 +1151,11 @@ func buildAltPick(e types.ScoredETF, n types.NewsAnalysis, t types.TechnicalAnal
 	case e.Score >= 65:
 		rec = "buy"
 	}
-	if capped, _ := CapByPremium(rec, e.ETF.PremiumPct); capped != "" {
-		rec = capped
-	}
 	riskNotes := []string{}
+	if capped, note := CapByETFPremium(rec, e); note != "" {
+		rec = capped
+		riskNotes = append(riskNotes, note)
+	}
 	if capped, note := CapByPullbackCooldown(rec, e); note != "" {
 		rec = capped
 		riskNotes = append(riskNotes, "回撤冷却："+note)
@@ -1233,7 +1238,7 @@ func sanitizePicks(picks []types.FinalPick, st *types.AgentState, dec *types.Fin
 			if p.Recommendation == "" {
 				p.Recommendation = "hold"
 			}
-			if capped, note := CapByPremium(p.Recommendation, e.ETF.PremiumPct); note != "" {
+			if capped, note := CapByETFPremium(p.Recommendation, e); note != "" {
 				p.Recommendation = capped
 				p.Rationale = appendPickRiskNote(p.Rationale, "溢价风险："+note)
 			}
@@ -1343,18 +1348,20 @@ func holdCandidatesPayload(st *types.AgentState) []map[string]interface{} {
 			continue
 		}
 		row := map[string]interface{}{
-			"etf_code":     e.ETF.Code,
-			"etf_name":     e.ETF.Name,
-			"sector":       e.ETF.Sector,
-			"rank":         i + 1,
-			"score":        e.Score,
-			"score_gap":    bestScore - e.Score,
-			"action":       e.Action,
-			"action_desc":  e.ActionDesc,
-			"is_top5":      i < 5,
-			"premium_pct":  e.ETF.PremiumPct,
-			"premium_risk": PremiumRiskLabel(e.ETF.PremiumPct),
-			"indicators":   e.Indicators,
+			"etf_code":      e.ETF.Code,
+			"etf_name":      e.ETF.Name,
+			"sector":        e.ETF.Sector,
+			"rank":          i + 1,
+			"score":         e.Score,
+			"score_gap":     bestScore - e.Score,
+			"action":        e.Action,
+			"action_desc":   e.ActionDesc,
+			"is_top5":       i < 5,
+			"premium_pct":   e.ETF.PremiumPct,
+			"premium_risk":  ETFPremiumRisk(e),
+			"premium_limit": PremiumLimit(e),
+			"premium_rule":  e.PremiumRule,
+			"indicators":    e.Indicators,
 		}
 		if n, ok := newsByCode[e.ETF.Code]; ok {
 			row["news_sentiment"] = n.Sentiment

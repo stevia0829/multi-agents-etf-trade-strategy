@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/multi-agents-etf-trade-strategy/datasource"
@@ -24,7 +25,7 @@ const (
 // RegimeAgent 默认保留沪深300保护，仅在弱市对自身多头的黄金/国债开放20%旁路。
 // 分散风险是经验机制，金债同跌或假突破会失效；不能把债券当现金。
 // 其他分资产方案与修复档仅供实验，作用于 bear/risk_off 并限制仓位。
-// bull/neutral 原规则不变，不引入波动率打折、日内响应或新的数据服务。
+// 非弱市统一采用 100% 仓位上限，动量窗口仍按市场状态和均线独立切换。
 type RegimeAgent struct {
 	DS         datasource.ETFDataSource
 	Benchmark  string // 默认 510300
@@ -376,15 +377,10 @@ func SelectRiskEligible(scr *types.ScreenerResult, regimes map[string]*types.Reg
 	}
 }
 
-// classifyRegime 输出 (trend, score, positionCap)。
-//
-// PositionCap 设计原则（已对齐聚宽实战 + 保留风控旁路）：
-//   - bull / neutral_up / neutral：保持高仓位（1.0/0.95/0.85），让动量信号充分发挥；
-//   - bear：降仓 0.4，但仍允许部分动量反弹机会；
-//   - risk_off：仅在 MA120 跌破 + 60 日回撤 ≥ 8% 这类系统性风险时强制空仓。
-//
-// 旧版本（0.5/0.7/1.0）对 bull 没问题，但 neutral/neutral_up 机械打 50%/70% 折扣，
-// 在 A 股波段上经常把上涨初期识别成 neutral_up，损失明显。
+// classifyRegime 返回趋势、评分和仓位上限。两日策略回测中，非弱市统一上限
+// 可减少中性与多头之间切换引发的加减仓，代价是震荡反转时可能放大回撤。
+// 三档仍独立评分，新增须通过两日确认。弱势仅允许合格旧仓最多 40%，
+// 风险规避时普通标的上限为零，黄金及国债的例外由 CandidateRisks 单独判断。
 func classifyRegime(price, ma20, ma60, ma120, dd float64) (string, float64, float64) {
 	// risk_off：价格跌破 MA120 且 60 日回撤 ≥ 8%
 	if ma120 > 0 && price < ma120 && dd >= 0.08 {
@@ -401,10 +397,10 @@ func classifyRegime(price, ma20, ma60, ma120, dd float64) (string, float64, floa
 	}
 	// neutral_up：价格 > MA60 但未形成完整多头排列
 	if ma60 > 0 && price > ma60 {
-		return "neutral_up", 65, 0.95
+		return "neutral_up", 65, 1.0
 	}
 	// neutral：其他
-	return "neutral", 50, 0.85
+	return "neutral", 50, 1.0
 }
 
 func composeRegimeSummary(r *types.RegimeAnalysis) string {
@@ -489,43 +485,146 @@ func CapRecommendation(reco string, regime *types.RegimeAnalysis) string {
 	return reco
 }
 
-// 溢价率风险阈值：高溢价说明场内追捧 / 套利空间被透支，追高风险大。
+// A 股默认规则。只对经单独回测的代码放宽暂停新增线，不豁免追高提醒。
 const (
-	PremiumWarnThreshold      = 0.015 // ≥ +1.5% 提示风险，strong_buy → buy
-	PremiumDowngradeThreshold = 0.03  // ≥ +3.0% 强制降档，buy → hold；strong_buy → hold
+	PremiumWarnThreshold      = 0.015
+	PremiumDowngradeThreshold = 0.03
+	NasdaqPremiumCode         = "513100"
+	maxPremiumAllowance       = 0.015
 )
 
-// CapByPremium 根据溢价率对 recommendation 做风险降档。
-// 仅对正溢价（场内追高）生效；折价（IOPV 高于 Price）不降档。
-// 返回降档后的 recommendation 与人话说明（无降档时 note 为空）。
-func CapByPremium(reco string, premiumPct float64) (string, string) {
-	if premiumPct >= PremiumDowngradeThreshold {
-		switch reco {
-		case "strong_buy", "buy":
-			return "hold", fmt.Sprintf("溢价率 +%.2f%% ≥ %.1f%%，追高风险显著，强制降档为 hold", premiumPct*100, PremiumDowngradeThreshold*100)
+// PremiumRuleFor 依据 513100 历史上持续正溢价的现象，在大盘中性及以上时
+// 取此前 60、120 个观测日中位数的较低值。申购恢复或溢价突然收敛时历史会失效，
+// 所以最多放宽 1.5 个百分点，弱市、未知、其他代码及数据过期均沿用 A 股规则。
+// day 为当前溢价的观测日期。日线代理回放需传入已公布净值的所属日期，禁止纳入当日。
+func PremiumRuleFor(code, trend, day string, history []datasource.PremiumSample) *types.PremiumRule {
+	if code != NasdaqPremiumCode {
+		return nil
+	}
+	r := &types.PremiumRule{Limit: PremiumDowngradeThreshold}
+	if trend != "bull" && trend != "neutral_up" && trend != "neutral" {
+		r.Fallback = "大盘偏弱或状态未确认"
+		return r
+	}
+	asOf, err := time.Parse(time.DateOnly, day)
+	if err != nil {
+		r.Fallback = "报价日期未对齐"
+		return r
+	}
+	// 限制样本跨度，防止长期停跑后只更新一天就重新放宽。实测报价优先于同日净值代理。
+	oldest := asOf.AddDate(0, 0, -210).Format(time.DateOnly)
+	byDay := make(map[string]datasource.PremiumSample)
+	for _, s := range history {
+		if s.Code != code || s.Date >= day || s.Date < oldest || byDay[s.Date].IOPV > 0 {
+			continue
+		}
+		if _, err := time.Parse(time.DateOnly, s.Date); err != nil {
+			continue
+		}
+		if _, ok := s.Premium(); ok {
+			byDay[s.Date] = s
 		}
 	}
-	if premiumPct >= PremiumWarnThreshold {
+	if len(byDay) < 120 {
+		r.Fallback = "近 210 天有效历史不足 120 日"
+		return r
+	}
+	dates := make([]string, 0, len(byDay))
+	for d := range byDay {
+		dates = append(dates, d)
+	}
+	sort.Strings(dates)
+	r.AsOf = dates[len(dates)-1]
+	if r.AsOf < asOf.AddDate(0, 0, -10).Format(time.DateOnly) {
+		r.Fallback = "历史已超过 10 天未更新"
+		return r
+	}
+	var values [120]float64
+	for i := range values {
+		s := byDay[dates[len(dates)-1-i]]
+		values[i], _ = s.Premium()
+		if s.IOPV == 0 {
+			r.NAVCount++
+		}
+	}
+	sort.Float64s(values[:60])
+	r.Median60 = (values[29] + values[30]) / 2
+	sort.Float64s(values[:])
+	r.Median120 = (values[59] + values[60]) / 2
+	r.Limit += max(0., min(maxPremiumAllowance, r.Median60, r.Median120))
+	return r
+}
+
+func PremiumLimit(e types.ScoredETF) float64 {
+	if r := e.PremiumRule; e.ETF.Code == NasdaqPremiumCode && e.ETF.IOPV > 0 && r != nil && r.Fallback == "" && r.AsOf != "" &&
+		r.Limit >= PremiumDowngradeThreshold && r.Limit <= PremiumDowngradeThreshold+maxPremiumAllowance {
+		return r.Limit
+	}
+	return PremiumDowngradeThreshold
+}
+
+// PremiumNote 解释当前买入限制。无法观测时保留原有跳过行为，不将缺值解释为平价。
+func PremiumNote(e types.ScoredETF) string {
+	if e.ETF.IOPV <= 0 {
+		return "缺少有效 IOPV，未执行溢价过滤"
+	}
+	limit := PremiumLimit(e)
+	basis := "A 股默认规则"
+	if r := e.PremiumRule; e.ETF.Code == NasdaqPremiumCode && r != nil {
+		if r.Fallback != "" {
+			basis = r.Fallback + "，沿用" + basis
+		} else {
+			basis = fmt.Sprintf("截至 %s，近 60 / 120 日溢价中位数为 %+.2f%% / %+.2f%%（含 %d 日净值估算），最多放宽 1.5 个百分点", r.AsOf, r.Median60*100, r.Median120*100, r.NAVCount)
+		}
+	}
+	return fmt.Sprintf("%s。当前溢价 %+.2f%%，达到 %.1f%% 提醒，达到 %.2f%% 暂停新增", basis, e.ETF.PremiumPct*100, PremiumWarnThreshold*100, limit*100)
+}
+
+func CapByETFPremium(reco string, e types.ScoredETF) (string, string) {
+	if e.ETF.IOPV <= 0 {
+		return reco, ""
+	}
+	return capPremium(reco, e.ETF.PremiumPct, PremiumLimit(e))
+}
+
+// CapByPremium 保留不提供标的和历史时的 A 股规则。
+func CapByPremium(reco string, premiumPct float64) (string, string) {
+	return capPremium(reco, premiumPct, PremiumDowngradeThreshold)
+}
+
+func capPremium(reco string, pct, limit float64) (string, string) {
+	switch premiumLabel(pct, limit) {
+	case "high":
+		if reco == "strong_buy" || reco == "buy" {
+			return "hold", fmt.Sprintf("溢价率 %+.2f%% ≥ %.2f%%，暂停新增，降为 hold", pct*100, limit*100)
+		}
+	case "elevated":
 		if reco == "strong_buy" {
-			return "buy", fmt.Sprintf("溢价率 +%.2f%% ≥ %.1f%%，追高风险偏高，由 strong_buy 降为 buy", premiumPct*100, PremiumWarnThreshold*100)
+			return "buy", fmt.Sprintf("溢价率 %+.2f%% ≥ %.1f%%，追高风险偏高，由 strong_buy 降为 buy", pct*100, PremiumWarnThreshold*100)
 		}
 	}
 	return reco, ""
 }
 
-// PremiumRiskLabel 给定溢价率返回风险等级标签，用于报告 / reasoning 展示。
-//
-//	+3% 以上 → high
-//	+1.5%~+3% → elevated
-//	-0.5%~+1.5% → normal
-//	-0.5% 以下 → discount（折价，可关注套利）
+func ETFPremiumRisk(e types.ScoredETF) string {
+	if e.ETF.IOPV <= 0 {
+		return "unknown"
+	}
+	return premiumLabel(e.ETF.PremiumPct, PremiumLimit(e))
+}
+
 func PremiumRiskLabel(premiumPct float64) string {
+	return premiumLabel(premiumPct, PremiumDowngradeThreshold)
+}
+
+func premiumLabel(pct, limit float64) string {
+	// 消除价格相除的浮点尾差，刚好触线时按更严格的一档处理。
 	switch {
-	case premiumPct >= PremiumDowngradeThreshold:
+	case pct >= limit-1e-12:
 		return "high"
-	case premiumPct >= PremiumWarnThreshold:
+	case pct >= PremiumWarnThreshold-1e-12:
 		return "elevated"
-	case premiumPct <= -0.005:
+	case pct <= -0.005:
 		return "discount"
 	default:
 		return "normal"
