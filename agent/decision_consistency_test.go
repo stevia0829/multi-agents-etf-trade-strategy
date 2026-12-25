@@ -223,3 +223,43 @@ func TestPreOpenCannotAddSecondQuantTarget(t *testing.T) {
 		t.Fatalf("竞价复核突破量化权限: %+v", out)
 	}
 }
+
+func TestWeakMarketExemptionKeepsConfirmationAndPremiumVeto(t *testing.T) {
+	const code = "513100"
+	for _, tc := range []struct {
+		confirmed bool
+		premium   float64
+		buy       bool
+	}{
+		{false, .01, false}, {true, .01, true}, {true, .03, false},
+	} {
+		st := decisionTestState("risk_off")
+		st.MarketRegime = st.Regime
+		best := &st.Screener.Top5[0]
+		best.ETF.IOPV, best.ETF.PremiumPct = 1, tc.premium
+		st.Screener.Best = *best
+		st.CandidateRegimes = NewRegimeAgent(nil).CandidateRisks(context.Background(), st.MarketRegime, st.Screener.Top5)
+		st.Regime = st.CandidateRegimes[code]
+		st.Quant = &StyleSignal{Leader: code, PreviousLeader: code, EntryConfirmed: tc.confirmed, Reason: "连续两日确认通过"}
+		if !tc.confirmed {
+			st.Quant.PreviousLeader, st.Quant.Reason = "512800", "连续两日确认未满足"
+		}
+		applyStyleRisk(st.Quant, styleRanking{st.Screener, st.CandidateRegimes}, "")
+		for _, model := range []decisionTestLLM{{reply: `{"recommendation":"strong_buy"}`}, {err: errors.New("offline")}} {
+			got, err := NewFinalAgent(model).Run(context.Background(), st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.DecisionNotes) == 0 || !strings.HasPrefix(got.DecisionNotes[0], "连续两日确认") ||
+				(len(got.Picks) == 1) != tc.buy || (got.EntryPrice > 0) != tc.buy || strings.Contains(got.Reasoning, "资产风险否决") {
+				t.Fatalf("豁免影响了确认或溢价限制 %+v %+v", tc, got)
+			}
+			st.Final = got
+			open := &types.PreOpenAnalysis{Snapshots: []types.PreOpenSnapshot{{ETFCode: code, Verdict: "enter", AdjEntry: 2}}}
+			applyPreOpenDecisionLimit(open, st)
+			if (open.Snapshots[0].AdjEntry > 0) != tc.buy {
+				t.Fatalf("竞价复核未遵守日报权限 %+v %+v", tc, open)
+			}
+		}
+	}
+}

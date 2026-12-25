@@ -266,7 +266,7 @@ func TestFinalAndPreOpenUseEachCandidatesRisk(t *testing.T) {
 	}
 }
 
-func TestDefensiveBypassRequiresGoldOrBondAndOwnBullTrend(t *testing.T) {
+func TestDefensiveGoldAndBondStillRequireOwnBullTrend(t *testing.T) {
 	up, down, flat := make([]float64, 200), make([]float64, 200), make([]float64, 200)
 	for i := range up {
 		up[i] = 100 + float64(i)*.1
@@ -286,8 +286,57 @@ func TestDefensiveBypassRequiresGoldOrBondAndOwnBullTrend(t *testing.T) {
 		if (CapRecommendation("buy", risks["518880"]) == "buy") != goldUp {
 			t.Fatal("gold bypass did not require own bull trend")
 		}
-		if risks["511090"].PositionCap != .2 || CapRecommendation("buy", risks["513100"]) != "avoid" {
+		if risks["511090"].PositionCap != .2 || CapRecommendation("buy", risks["513100"]) != "buy" || risks["513100"].PositionCap != 1 {
 			t.Fatal("defensive policy misclassified equity or bond")
+		}
+	}
+}
+
+func TestHS300ExemptionIsLimitedToSelectedCodesAndWeakMarkets(t *testing.T) {
+	exempt := []string{"513520", "513100", "513400", "159529", "513030", "159329", "161226", "501018", "159985"}
+	var top []types.ScoredETF
+	for _, code := range exempt {
+		top = append(top, types.ScoredETF{ETF: types.ETF{Code: code}})
+	}
+	others := []types.ETF{
+		{Code: "513130", Sector: "港股"}, {Code: "513120", Sector: "港股"}, {Code: "513090", Sector: "港股"},
+		{Code: "515220", Sector: "能源"}, {Code: "159865", Sector: "农产品"}, {Code: "510300", Sector: "宽基"},
+		{Code: "999999", Sector: "海外"}, {Code: "159941", Sector: "海外"},
+	}
+	for _, e := range others {
+		top = append(top, types.ScoredETF{ETF: e})
+	}
+	for _, tc := range []struct {
+		trend string
+		cap   float64
+	}{
+		{"bear", .4}, {"risk_off", 0}, {"bull", 1}, {"neutral_up", 1}, {"neutral", 1}, {"unknown", 0},
+	} {
+		a := NewRegimeAgent(nil)
+		m := types.RegimeAnalysis{Benchmark: "510300", Policy: a.Policy, Trend: tc.trend, BaseTrend: tc.trend, Score: 27, PositionCap: tc.cap}
+		before := m
+		risks := a.CandidateRisks(context.Background(), &m, top)
+		if m != before {
+			t.Fatalf("豁免改写了共享大盘状态 %+v", m)
+		}
+		for _, code := range exempt {
+			r := risks[code]
+			if tc.trend == "bear" || tc.trend == "risk_off" {
+				if r.Trend != TrendHS300Exempt || r.Score != m.Score || r.BaseTrend != m.Trend || r.PositionCap != 1 || CapRecommendation("buy", r) != "buy" {
+					t.Errorf("%s %s 的权限或评分错误 %+v", code, m.Trend, r)
+				}
+			} else if r != &m {
+				t.Errorf("%s 不应在 %s 修改风控 %+v", code, m.Trend, r)
+			}
+		}
+		for _, e := range others {
+			if risks[e.Code] != &m {
+				t.Errorf("%s 意外获得豁免 %+v", e.Code, risks[e.Code])
+			}
+		}
+		a.Policy = RegimeLegacy
+		if r := a.CandidateRisks(context.Background(), &m, top)["513030"]; r != &m {
+			t.Fatalf("legacy 应保留全资产沪深300限制 %+v", r)
 		}
 	}
 }

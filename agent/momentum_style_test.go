@@ -44,16 +44,61 @@ func TestStyleEntryConfirmationAndRetention(t *testing.T) {
 		{"B", "", "B", .2}, {"A", "", "", 0}, {"A", "A", "A", 1}, {"", "B", "B", .2},
 	} {
 		s := StyleSignal{SignalDate: "2026-07-02", PreviousLeader: tc.previous}
-		decideStyle(&s, r, tc.holding)
+		confirmEntry(&s, leader.ETF, "2026-07-01")
+		applyStyleRisk(&s, r, tc.holding)
 		if s.Target != tc.target || s.Cap != tc.cap {
 			t.Fatalf("%+v: %+v", tc, s)
 		}
 	}
 	leader.ETF.History[1].Close = .99
 	s := StyleSignal{SignalDate: "2026-07-02", PreviousLeader: "B"}
-	decideStyle(&s, r, "")
-	if s.Target != "" {
+	confirmEntry(&s, leader.ETF, "2026-07-01")
+	applyStyleRisk(&s, r, "")
+	if s.Target != "" || s.EntryConfirmed || !strings.Contains(s.Reason, "未高于昨收") {
 		t.Fatal("down day allowed a new entry")
+	}
+}
+
+func TestStyleRiskCannotGrantAddsOrReplaceRawLeader(t *testing.T) {
+	first := types.ScoredETF{ETF: types.ETF{Code: "512800"}}
+	old := types.ScoredETF{ETF: types.ETF{Code: "513030"}, Action: string(ActionHoldOnly)}
+	today := styleRanking{
+		screen: &types.ScreenerResult{Top5: []types.ScoredETF{first, old}, Best: old},
+		risks: map[string]*types.RegimeAnalysis{
+			"512800": {Benchmark: "510300", Trend: "bear", PositionCap: .4},
+			"513030": {Trend: TrendHS300Exempt, PositionCap: 1},
+		},
+	}
+	q := StyleSignal{Leader: first.ETF.Code, PreviousLeader: first.ETF.Code, EntryConfirmed: true}
+	applyStyleRisk(&q, today, first.ETF.Code)
+	if q.Target != first.ETF.Code || q.Cap != .4 || !q.EntryConfirmed || q.AllowsBuy(first.ETF.Code) {
+		t.Fatalf("弱势仅可续持，不能因两日确认而新增 %+v", q)
+	}
+	q = StyleSignal{Leader: first.ETF.Code, PreviousLeader: old.ETF.Code}
+	applyStyleRisk(&q, today, old.ETF.Code)
+	if q.Leader != first.ETF.Code || q.Target != old.ETF.Code || q.AllowsBuy(old.ETF.Code) {
+		t.Fatalf("等待确认时按原持仓适用规则续持 %+v", q)
+	}
+	today.risks[first.ETF.Code] = &types.RegimeAnalysis{Trend: "unknown"}
+	q = StyleSignal{Leader: first.ETF.Code, PreviousLeader: first.ETF.Code, EntryConfirmed: true}
+	applyStyleRisk(&q, today, old.ETF.Code)
+	if !q.KeepAllocation || q.Target != old.ETF.Code || q.AllowsBuy(first.ETF.Code) {
+		t.Fatalf("标的风控缺失应维持原仓位 %+v", q)
+	}
+}
+
+func TestConfirmationRequiresAdjacentCompletedPreviousBar(t *testing.T) {
+	day := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	for _, prev := range []types.KLine{
+		{Date: day.AddDate(0, 0, -2), Close: 1.73},
+		{Date: day.AddDate(0, 0, -1), Close: 1.73, IsPartial: true},
+	} {
+		q := StyleSignal{SignalDate: "2026-12-25", PreviousLeader: "513030"}
+		e := types.ETF{Code: "513030", History: []types.KLine{prev, {Date: day, Close: 1.739, IsPartial: true}}}
+		confirmEntry(&q, e, "2026-12-24")
+		if q.EntryConfirmed || !strings.Contains(q.Reason, "缺少相邻交易日") {
+			t.Fatalf("错误使用过期或未收盘行情 %+v", q)
+		}
 	}
 }
 

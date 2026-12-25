@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,9 +55,7 @@ func TestStylePreviewFreezesMarketAtPreviousClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	risks := r.CandidateRisks(ctx, market, rows.Top5)
-	agent.SelectRiskEligible(rows, risks, screen.TopN)
-	st := &types.AgentState{MarketRegime: market, CandidateRegimes: risks, Screener: rows}
+	st := &types.AgentState{MarketRegime: market, Screener: rows}
 	q, err := agent.ConfirmDailyRanking(ctx, screen, r, "weak-ma20", st)
 	if err != nil || *q != s || q.Target == "" || !q.AllowsBuy(q.Target) {
 		t.Fatalf("纯量化和综合日报的入场依据不一致: %+v %+v %v", s, q, err)
@@ -64,6 +63,67 @@ func TestStylePreviewFreezesMarketAtPreviousClose(t *testing.T) {
 	old, err := snap.GetKLineAsOf("510300", 1, prev)
 	if err != nil || len(old) != 1 || old[0].IsPartial || old[0].Close < 1 {
 		t.Fatalf("invalid prior close: %v %v", old, err)
+	}
+}
+
+func TestConfirmationUsesRawLeadersBeforeTradingLimits(t *testing.T) {
+	zone, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	day := time.Date(2026, 12, 25, 14, 55, 0, 0, zone)
+	prev := day.AddDate(0, 0, -1).Add(15 * time.Minute)
+	snap := styleSnapshot{bars: make(map[string][]types.KLine)}
+	for code, slope := range map[string]float64{"510300": -.004, "513120": .003, "513030": .002, "513100": .001} {
+		for i := 0; i <= 200; i++ {
+			price := math.Exp(slope * float64(i))
+			date := time.Date(day.Year(), day.Month(), day.Day()+i-200, 0, 0, 0, 0, zone)
+			snap.bars[code] = append(snap.bars[code], types.KLine{
+				Date: date, Open: price, Close: price, High: price, Low: price, Volume: 100, IsPartial: i == 200,
+			})
+		}
+	}
+	hk := agent.PoolEntry{Code: "513120", Sector: "港股"}
+	de := agent.PoolEntry{Code: "513030", Sector: "海外"}
+	nas := agent.PoolEntry{Code: "513100", Sector: "海外"}
+	for _, tc := range []struct {
+		name         string
+		prior, today agent.RotationPool
+		confirmed    bool
+		target, note string
+	}{
+		{"德国首次入选", agent.RotationPool{nas}, agent.RotationPool{de, nas}, false, "", "连续两日确认未满足"},
+		{"德国连续第一", agent.RotationPool{de, nas}, agent.RotationPool{de, nas}, true, de.Code, "豁免沪深300交易限制"},
+		{"昨日港股受限不能递补德国", agent.RotationPool{hk, de}, agent.RotationPool{de}, false, "", "连续两日确认未满足"},
+		{"今日港股受限不能递补德国", agent.RotationPool{de}, agent.RotationPool{hk, de}, false, "", "连续两日确认未满足"},
+		{"港股确认通过但最后被拦截", agent.RotationPool{hk, de}, agent.RotationPool{hk, de}, true, "", "沪深300风控限制"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := tc.today.EvaluateStyleSignal(ctx, snap, "weak-ma20", day, day, prev, "", tc.prior)
+			if err != nil || q.MarketTrend != "risk_off" || q.Style != "multi" || q.PreviousLeader != tc.prior[0].Code ||
+				q.Leader != tc.today[0].Code || q.EntryConfirmed != tc.confirmed || q.Target != tc.target ||
+				q.AllowsBuy(de.Code) != (tc.target == de.Code) || !strings.Contains(q.Reason, tc.note) {
+				t.Fatalf("量化信号不符 %+v %v", q, err)
+			}
+			if tc.target == "" && q.Cap != 0 || tc.target != "" && q.Cap != 1 {
+				t.Fatalf("仓位上限不符 %+v", q)
+			}
+			r := agent.NewRegimeAgent(snap)
+			r.AsOf = day
+			s := agent.NewScreenerAgent(snap)
+			s.AsOf, s.Rotation.Pool, s.PriorPool = day, tc.today, tc.prior
+			s.Rotation.Params.MinHistoryBars = 60
+			st := &types.AgentState{MarketRegime: r.MarketForScreening(ctx)}
+			st.Screener, err = s.RunWithMomentumRule(ctx, "weak-ma20", st.MarketRegime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			daily, err := agent.ConfirmDailyRanking(ctx, s, r, "weak-ma20", st)
+			if err != nil || *daily != q || st.Screener.Best.ETF.Code != q.Leader || st.CandidateRegimes[de.Code].Trend != agent.TrendHS300Exempt {
+				t.Fatalf("综合日报与量化信号不一致 %+v %+v %v", daily, q, err)
+			}
+		})
 	}
 }
 
@@ -120,9 +180,7 @@ func TestPoolChangeUsesLastTradingDaysPublishedRoster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	risks := r.CandidateRisks(ctx, market, top.Top5)
-	agent.SelectRiskEligible(top, risks, screen.TopN)
-	q, err := agent.ConfirmDailyRanking(ctx, screen, r, "weak-ma20", &types.AgentState{MarketRegime: market, CandidateRegimes: risks, Screener: top})
+	q, err := agent.ConfirmDailyRanking(ctx, screen, r, "weak-ma20", &types.AgentState{MarketRegime: market, Screener: top})
 	if err != nil || *q != live[0].Signal {
 		t.Fatalf("两个正式入口的生效名单不一致 %+v %v", q, err)
 	}

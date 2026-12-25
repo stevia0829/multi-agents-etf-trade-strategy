@@ -71,7 +71,7 @@ func BuildMarkdown(s *types.AgentState, now time.Time) string {
 		fmt.Fprintf(&b, "- 动量评分依据：%s\n", s.Screener.MomentumBasis)
 	}
 	if q := s.Quant; q != nil {
-		fmt.Fprintf(&b, "- 量化信号日 %s，前日首选 %q，本日首选 %q。%s。\n", q.SignalDate, q.PreviousLeader, q.Leader, q.Reason)
+		fmt.Fprintf(&b, "- 量化信号日 %s，%s\n", q.SignalDate, q.MomentumSummary())
 	}
 	if s.Final != nil {
 		b.WriteString(fmt.Sprintf("- 综合评分: **%.2f**  ·  建议: **`%s`**\n",
@@ -410,9 +410,9 @@ func writeCandidateRegimes(b *strings.Builder, s *types.AgentState) {
 		return
 	}
 	if s.MarketRegime != nil {
-		b.WriteString("沪深300市场背景：" + s.MarketRegime.Summary + "\n\n")
+		fmt.Fprintf(b, "沪深300市场状态为 %s，适用沪深300限制的标的上限为 %.0f%%。各标的实际规则见下表。\n\n", s.MarketRegime.Trend, s.MarketRegime.PositionCap*100)
 	}
-	b.WriteString("候选保持量化排名；最佳目标选择排名最高且风控允许新增的主候选。各单只上限不能相加，合计仍受最终策略上限约束。\n\n")
+	b.WriteString("先确认连续两日动量首选，再应用交易限制。首选受限时不递补买入。各单只上限不能相加，合计仍受最终策略上限约束。\n\n")
 	b.WriteString("| ETF | 资产组 | 风险基准 | 趋势 | 上限 | 已完成日K |\n|---|---|---|---|---|---|\n")
 	for _, e := range s.Screener.Top5 {
 		if r := s.CandidateRegimes[e.ETF.Code]; r != nil {

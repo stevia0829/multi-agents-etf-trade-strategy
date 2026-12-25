@@ -40,26 +40,13 @@ func (r styleRanking) eligible(c types.ScoredETF) bool {
 	return risk != nil && risk.PositionCap > 0 && CapRecommendation("buy", risk) == "buy"
 }
 
-func (r styleRanking) leader() string {
-	if r.eligible(r.screen.Best) {
-		return r.screen.Best.ETF.Code
-	}
-	return ""
-}
-
-func (pool RotationPool) rankStyle(ctx context.Context, ds datasource.ETFDataSource, asOf time.Time, style string, regime *RegimeAgent, market *types.RegimeAnalysis) (styleRanking, error) {
+func (pool RotationPool) rankStyle(ctx context.Context, ds datasource.ETFDataSource, asOf time.Time, style string) (*types.ScreenerResult, error) {
 	s := NewScreenerAgent(ds)
 	s.AsOf = asOf
 	s.Rotation.Pool = pool
 	s.Rotation.Params.MinHistoryBars = 60
 	s.Rotation.Params.setMomentumStyle(style)
-	scr, err := s.Run(ctx)
-	if err != nil {
-		return styleRanking{}, err
-	}
-	risks := regime.CandidateRisks(ctx, market, scr.Top5)
-	SelectRiskEligible(scr, risks, s.TopN)
-	return styleRanking{scr, risks}, nil
+	return s.Run(ctx)
 }
 
 // EvaluateStyleSignal 使用所选方案在相邻两日的独立排名；切换日不会拼接两个方案的第一名。
@@ -93,76 +80,104 @@ func (pool RotationPool) EvaluateStyleSignal(ctx context.Context, ds datasource.
 	if market.AsOfDate != expectedMarketDate {
 		return result, fmt.Errorf("沪深300风控日 %s 与预期 %s 不匹配", market.AsOfDate, expectedMarketDate)
 	}
-	today, err := pool.rankStyle(ctx, ds, asOf, style, r, market)
+	today, err := pool.rankStyle(ctx, ds, asOf, style)
 	if err != nil {
 		return result, err
 	}
-	return priorPool.confirmStyle(ctx, ds, r, today, result, previousClose, held)
-}
-
-func (pool RotationPool) confirmStyle(ctx context.Context, ds datasource.ETFDataSource, regime *RegimeAgent, today styleRanking, result StyleSignal, previousClose time.Time, held string) (StyleSignal, error) {
-	if !previousClose.IsZero() {
-		if previousClose.Format("2006-01-02") >= result.SignalDate {
-			return result, fmt.Errorf("两日确认需要前一交易日")
-		}
-		priorRegime := *regime
-		priorRegime.AsOf = previousClose
-		prevMarket, err := priorRegime.Run(ctx)
-		if err != nil {
-			return result, err
-		}
-		if prevMarket.AsOfDate != previousClose.Format("2006-01-02") {
-			return result, fmt.Errorf("前日沪深300行情缺失")
-		}
-		prior, err := pool.rankStyle(ctx, ds, previousClose, result.Style, &priorRegime, prevMarket)
-		if err != nil {
-			return result, err
-		}
-		result.PreviousLeader = prior.leader()
+	if err := priorPool.confirmStyle(ctx, ds, today, &result, previousClose); err != nil {
+		return result, err
 	}
-	decideStyle(&result, today, held)
+	risks := r.CandidateRisks(ctx, market, today.Top5)
+	applyStyleRisk(&result, styleRanking{today, risks}, held)
 	return result, nil
 }
 
-func decideStyle(s *StyleSignal, today styleRanking, held string) {
-	s.Leader = today.leader()
-	best := today.screen.Best
-	risk := today.risks[best.ETF.Code]
-	if risk == nil || len(today.screen.Top5) == 0 {
-		s.Reason = "无合格候选"
-		return
+// confirmStyle 比较同一动量方案的原始第一名。昨日交易权限不影响今日确认，
+// 今日的权限在确认结束后判断，不能把排名靠后的可买标的递补到第一名。
+func (pool RotationPool) confirmStyle(ctx context.Context, ds datasource.ETFDataSource, today *types.ScreenerResult, result *StyleSignal, previousClose time.Time) error {
+	if len(today.Top5) == 0 {
+		result.Reason = "无合格候选"
+		return nil
 	}
-	if risk.Trend == "unknown" {
-		s.Target = held
-		s.KeepAllocation = true
-		s.Reason = "标的风控缺失，维持原仓位"
-		return
-	}
-	if s.Leader == "" && !(risk.Trend == "bear" && held == best.ETF.Code) {
-		s.Reason = "风控限制，目标为空仓"
-		return
-	}
-	s.Reason = "沿用当前标的及风控上限"
-	h := best.ETF.History
-	up := len(h) >= 2 && h[len(h)-1].Date.Format("2006-01-02") == s.SignalDate && h[len(h)-1].Close > h[len(h)-2].Close
-	s.EntryConfirmed = s.Leader != "" && s.Leader == s.PreviousLeader && up
-	if held != best.ETF.Code {
-		if s.EntryConfirmed {
-			s.Reason = "同一方案连续两日获选，且信号价高于昨收"
-		} else {
-			s.Reason = "入场确认未满足，目标为空仓"
-			found := false
-			for _, c := range today.screen.Top5 {
-				if c.ETF.Code == held && today.eligible(c) && c.Action != string(ActionAvoid) {
-					best, risk, found = c, today.risks[held], true
-					s.Reason = "新标的等待确认，原持仓仍合格"
-					break
-				}
-			}
-			if !found {
-				return
+	priorDate := ""
+	if !previousClose.IsZero() {
+		priorDate = previousClose.Format(time.DateOnly)
+		if priorDate >= result.SignalDate {
+			return fmt.Errorf("两日确认需要前一交易日")
+		}
+		prior, err := pool.rankStyle(ctx, ds, previousClose, result.Style)
+		if err != nil {
+			return err
+		}
+		if len(prior.Top5) > 0 {
+			e := prior.Top5[0].ETF
+			if h := e.History; len(h) > 0 && !h[len(h)-1].IsPartial && h[len(h)-1].Date.Format(time.DateOnly) == priorDate {
+				result.PreviousLeader = e.Code
 			}
 		}
+	}
+	confirmEntry(result, today.Top5[0].ETF, priorDate)
+	return nil
+}
+
+func confirmEntry(s *StyleSignal, e types.ETF, priorDate string) {
+	s.Leader = e.Code
+	h := e.History
+	switch {
+	case s.PreviousLeader == "":
+		s.Reason = "连续两日确认未满足，前一交易日无有效首选"
+	case s.PreviousLeader != s.Leader:
+		s.Reason = fmt.Sprintf("连续两日确认未满足，首选从 %s 变为 %s", s.PreviousLeader, s.Leader)
+	case len(h) < 2 || h[len(h)-1].Date.Format(time.DateOnly) != s.SignalDate ||
+		h[len(h)-2].Date.Format(time.DateOnly) != priorDate || h[len(h)-2].IsPartial:
+		s.Reason = "连续两日首选相同，缺少相邻交易日的有效价格"
+	case !(h[len(h)-1].Close > h[len(h)-2].Close && h[len(h)-2].Close > 0):
+		s.Reason = "连续两日首选相同，信号价未高于昨收"
+	default:
+		s.EntryConfirmed = true
+		s.Reason = "连续两日确认通过，信号价高于昨收"
+	}
+}
+
+// applyStyleRisk 只限制最终目标。等待确认期间，主排名内仍符合条件的旧仓
+// 按自身风控续持。风控可以否决已确认的交易，但不回写动量首选或确认结果。
+func applyStyleRisk(s *StyleSignal, today styleRanking, held string) {
+	if len(today.screen.Top5) == 0 {
+		return
+	}
+	best := today.screen.Top5[0]
+	risk := today.risks[s.Leader]
+	if risk == nil || risk.Trend == "unknown" {
+		s.Target = held
+		s.KeepAllocation = true
+		s.Reason += "。标的风控缺失，维持原仓位"
+		return
+	}
+	if risk.Trend == TrendHS300Exempt {
+		s.Reason += "。" + s.Leader + " 豁免沪深300交易限制"
+	}
+	if held != s.Leader && !s.EntryConfirmed {
+		for _, c := range today.screen.Top5 {
+			if c.ETF.Code == held && today.eligible(c) && c.Action != string(ActionAvoid) {
+				best, risk = c, today.risks[held]
+				break
+			}
+		}
+		if best.ETF.Code != held {
+			s.Reason += "。目标为空仓"
+			return
+		}
+	}
+	if !today.eligible(best) && !(held == best.ETF.Code && risk.Trend == "bear" && risk.PositionCap > 0) {
+		gate := "标的风控"
+		if risk.Benchmark == "510300" {
+			gate = "沪深300风控"
+		}
+		s.Reason += "。" + gate + "限制，目标为空仓"
+		return
+	}
+	if best.ETF.Code == held {
+		s.Reason += "。按风控上限续持 " + held
 	}
 	s.Target, s.Name, s.Sector = best.ETF.Code, best.ETF.Name, best.ETF.Sector
 	s.Cap, s.Score, s.AssetTrend = risk.PositionCap, best.Score, risk.Trend
@@ -171,6 +186,38 @@ func decideStyle(s *StyleSignal, today styleRanking, held string) {
 // ConfirmDailyRanking 将同一套纯量化入场与续持规则作用于日报已完成的排名。
 // 使用基准的相邻交易日，覆盖周末、休市及盘前读取上一交易日收盘的情况。
 func ConfirmDailyRanking(ctx context.Context, s *ScreenerAgent, r *RegimeAgent, rule string, st *types.AgentState) (*StyleSignal, error) {
+	result, err := confirmDailyLeaders(ctx, s, r, rule, st)
+	if err != nil {
+		return nil, err
+	}
+	// 报告保留全部候选的逐只风控，追加的持仓观察位不参与续持决策。
+	st.CandidateRegimes = r.CandidateRisks(ctx, st.MarketRegime, st.Screener.Top5)
+	if result.KeepAllocation || len(st.Screener.Top5) == 0 {
+		return result, nil
+	}
+	screen := *st.Screener
+	if s.TopN > 0 && len(screen.Top5) > s.TopN {
+		screen.Top5 = screen.Top5[:s.TopN]
+	}
+	ranking := styleRanking{&screen, st.CandidateRegimes}
+	held := ""
+	for _, c := range screen.Top5 {
+		if !c.IsCurrentHold {
+			continue
+		}
+		if c.ETF.Code == result.Leader {
+			held = c.ETF.Code
+			break
+		}
+		if held == "" && ranking.eligible(c) && c.Action != string(ActionAvoid) {
+			held = c.ETF.Code
+		}
+	}
+	applyStyleRisk(result, ranking, held)
+	return result, nil
+}
+
+func confirmDailyLeaders(ctx context.Context, s *ScreenerAgent, r *RegimeAgent, rule string, st *types.AgentState) (*StyleSignal, error) {
 	market := st.MarketRegime
 	result := StyleSignal{MarketDate: market.AsOfDate, MarketTrend: market.Trend, PriceVsMA20: market.PriceVsMA20}
 	style, err := MomentumStyle(rule, market)
@@ -196,28 +243,6 @@ func ConfirmDailyRanking(ctx context.Context, s *ScreenerAgent, r *RegimeAgent, 
 			return &result, nil
 		}
 	}
-	if len(st.Screener.Top5) == 0 {
-		result.Reason = "无合格候选"
-		return &result, nil
-	}
-	screen := *st.Screener
-	if s.TopN > 0 && len(screen.Top5) > s.TopN {
-		screen.Top5 = screen.Top5[:s.TopN]
-	}
-	ranking := styleRanking{&screen, st.CandidateRegimes}
-	held := ""
-	for _, c := range screen.Top5 {
-		if !c.IsCurrentHold {
-			continue
-		}
-		if c.ETF.Code == screen.Best.ETF.Code {
-			held = c.ETF.Code
-			break
-		}
-		if held == "" && ranking.eligible(c) && c.Action != string(ActionAvoid) {
-			held = c.ETF.Code
-		}
-	}
 	zone, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
 		return nil, err
@@ -230,6 +255,6 @@ func ConfirmDailyRanking(ctx context.Context, s *ScreenerAgent, r *RegimeAgent, 
 	if priorPool == nil {
 		priorPool = s.Rotation.Pool
 	}
-	confirmed, err := priorPool.confirmStyle(ctx, s.DS, r, ranking, result, prior, held)
-	return &confirmed, err
+	err = priorPool.confirmStyle(ctx, s.DS, st.Screener, &result, prior)
+	return &result, err
 }

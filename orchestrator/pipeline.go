@@ -98,11 +98,7 @@ func (p *Pipeline) Run(ctx context.Context) (*types.AgentState, error) {
 		return nil, fmt.Errorf("no qualified ETF found")
 	}
 	state.Screener = scr
-	// 在新闻、技术和资金主路径锁定目标前完成风控筛选，避免分析对象错位。
-	state.CandidateRegimes = p.Regime.CandidateRisks(ctx, state.MarketRegime, scr.Top5)
-	if p.Regime.Policy != agent.RegimeLegacy {
-		agent.SelectRiskEligible(scr, state.CandidateRegimes, p.Screener.TopN)
-	}
+	// 两日确认使用原始排名，随后才对目标应用交易限制。不得提前替换首选。
 	state.Quant, err = agent.ConfirmDailyRanking(ctx, &screener, p.Regime, p.MomentumRule, state)
 	if err != nil {
 		return nil, fmt.Errorf("量化确认: %w", err)

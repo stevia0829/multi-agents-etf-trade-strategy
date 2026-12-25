@@ -169,7 +169,8 @@ type FinalPick struct {
 	Rationale      string  `json:"rationale"`
 }
 
-// StyleSignal 同时记录风格依据、两日可买首选与持仓决策。Cap 是目标仓位上限。
+// StyleSignal 记录风格依据、两日原始动量首选与风控后的持仓决策。
+// EntryConfirmed 仅代表同一标的连续两日第一且价格上涨，新增权限须调用 AllowsBuy。
 type StyleSignal struct {
 	SignalDate     string
 	MarketDate     string
@@ -189,9 +190,23 @@ type StyleSignal struct {
 	Reason         string
 }
 
+// MomentumSummary 在日报和命令行区分动量首选与实际交易权限。
+func (s StyleSignal) MomentumSummary() string {
+	previous, current := s.PreviousLeader, s.Leader
+	if previous == "" {
+		previous = "无"
+	}
+	if current == "" {
+		current = "无"
+	}
+	return "前日动量首选 " + previous + "，本日动量首选 " + current + "。" + s.Reason + "。"
+}
+
 // AllowsBuy 校验同一标的的量化新增权限，供综合决策、竞价复核和盘中观察共用。
 func (s *StyleSignal) AllowsBuy(code string) bool {
-	return s != nil && s.EntryConfirmed && !s.KeepAllocation && s.Cap > 0 && code != "" && code == s.Target && code == s.Leader && code == s.PreviousLeader
+	return s != nil && s.EntryConfirmed && !s.KeepAllocation && s.Cap > 0 &&
+		s.AssetTrend != "bear" && s.AssetTrend != "risk_off" && s.AssetTrend != "unknown" &&
+		code != "" && code == s.Target && code == s.Leader && code == s.PreviousLeader
 }
 
 type AgentState struct {

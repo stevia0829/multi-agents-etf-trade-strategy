@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/multi-agents-etf-trade-strategy/agent"
 	"github.com/multi-agents-etf-trade-strategy/types"
 )
 
@@ -30,6 +31,32 @@ func TestHTMLReportEscapesExternalTextAndDisclosesPartialData(t *testing.T) {
 	for _, bad := range []string{"<script>alert(1)</script>", "<img src=x", "建议轮动至危险标的", "ZgotmplZ", "+7750.0%"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("unsafe or inconsistent output %q", bad)
+		}
+	}
+}
+
+func TestReportsExplainUnconfirmedExemptLeader(t *testing.T) {
+	st := mkState()
+	st.RunMode = "close-preview"
+	st.Final = &types.FinalDecision{Recommendation: "avoid"}
+	st.Screener.Top5[0].ETF = types.ETF{Code: "513030", Name: "德国ETF", Sector: "海外"}
+	st.Screener.Best = st.Screener.Top5[0]
+	st.Quant = &types.StyleSignal{SignalDate: "2026-12-25", PreviousLeader: "513100", Leader: "513030", Reason: "连续两日确认未满足。目标为空仓"}
+	st.MarketRegime = &types.RegimeAnalysis{Benchmark: "510300", Trend: "risk_off"}
+	st.Regime = &types.RegimeAnalysis{Benchmark: "510300", Trend: agent.TrendHS300Exempt, PositionCap: 1, Summary: "513030 豁免沪深300交易限制"}
+	st.CandidateRegimes = map[string]*types.RegimeAnalysis{"513030": st.Regime}
+	html, err := BuildHTML(st, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, page := range []string{html, BuildMarkdown(st, time.Now())} {
+		for _, want := range []string{"前日动量首选 513100", "本日动量首选 513030", "连续两日确认未满足", "目标为空仓", "豁免沪深300交易限制"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("缺少 %q", want)
+			}
+		}
+		if strings.Contains(page, "最佳目标选择排名最高且风控允许新增") {
+			t.Fatal("报告仍然描述旧版递补规则")
 		}
 	}
 }

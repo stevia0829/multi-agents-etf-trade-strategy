@@ -34,7 +34,7 @@ func Run() {
 		comparePools  = flag.String("compare-pools", "", "style-preview 使用同一份尾盘快照对照指定月度目录中的 A/B/C/D")
 		styleRule     = flag.String("style-rule", "", "动量评分规则：weak-ma20 / weak / single / multi。综合日报默认 weak-ma20，style-preview 默认 weak")
 		premiumPolicy = flag.String("premium-policy", "fund", "实时综合日报溢价风控，fund 按已验证代码调整，fixed 统一使用 A 股阈值")
-		regimePolicy  = flag.String("regime-policy", agent.DefaultRegimePolicy, "advice风控：asset_defensive（默认，弱市黄金/国债20%旁路） / legacy（原保护） / sector_momentum（弱市板块限仓实验） / asset_v2、asset_recovery（实验）")
+		regimePolicy  = flag.String("regime-policy", agent.DefaultRegimePolicy, "advice风控：asset_defensive（默认，指定海外和商品豁免沪深300交易限制，弱市金债上限20%） / legacy（全资产沪深300保护） / sector_momentum（弱市板块限仓实验） / asset_v2、asset_recovery（实验）")
 		btStart       = flag.String("bt-start", "", "backtest 起始日 (YYYY-MM-DD)")
 		btEnd         = flag.String("bt-end", "", "backtest 结束日 (YYYY-MM-DD)，默认 --date 或今天")
 		btStep        = flag.Int("bt-step", 5, "backtest 采样间隔（交易日，状态化模式下忽略）")
@@ -301,6 +301,9 @@ func Run() {
 
 	fmt.Println()
 	fmt.Println("动量评分依据：", state.Screener.MomentumBasis)
+	if q := state.Quant; q != nil {
+		fmt.Println(q.MomentumSummary())
+	}
 	fmt.Println("--- Top5 候选 ---")
 	for i, e := range state.Screener.Top5 {
 		tag := ""

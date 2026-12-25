@@ -254,7 +254,7 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 
 	prompt := finalSystemPrompt
 	if st.Quant != nil {
-		prompt += "\n量化权限优先于上面的精选规则。quant_signal.Target 是唯一允许的标的。仅在 EntryConfirmed 且 Cap 大于零且 KeepAllocation 为假时可以新增。其他标的只做分析。消息面、技术面和资金只能维持或降低建议。"
+		prompt += "\n量化权限优先于上面的精选规则。两日首选只代表动量排名。仅当 Target 与 Leader 一致、EntryConfirmed 为真、Cap 大于零、KeepAllocation 为假且目标风控允许新增时，才可新增 Target。hs300_exempt 表示该标的豁免沪深300交易限制，仍须检查溢价。其他标的只做分析。消息面、技术面和资金只能维持或降低建议。"
 	}
 	err := callLLMJSON(ctx, a.LLM, prompt, user, dec, func(raw string) {
 		if dec.Reasoning == "" {
@@ -269,7 +269,7 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 	modelReco := dec.Recommendation
 	modelCap := dec.PositionCap
 	// 评分、阈值和宏观否决由代码统一执行，模型输出不能覆盖交易规则。
-	applyScoreAndRegime(dec, st)
+	applyBaseScore(dec, st)
 	if capped, note := CapByETFPremium(dec.Recommendation, target); note != "" {
 		dec.Recommendation = capped
 		dec.DecisionNotes = append(dec.DecisionNotes, note)
@@ -304,12 +304,12 @@ func (a *FinalAgent) Run(ctx context.Context, st *types.AgentState) (*types.Fina
 		}
 		dec.Reasoning += "【盈亏比提示】" + note + "。"
 	}
+	applyRegimeLimit(dec, st)
 	dec.TargetETF = target
 	dec.NewsAnalysis = deref(st.News)
 	dec.GlobalAnalysis = derefG(st.Global)
 	dec.TechAnalysis = derefT(st.Tech)
 	dec.GeneratedAt = time.Now()
-	dec.ScoreBreakdown = scoreBreakdown(st)
 	dec.Reasoning = appendPickRiskNote(dec.Reasoning, fmt.Sprintf("代码统一结论：综合分 %.2f，基础建议 %s，风险过滤后 %s；执行以此结论及风险过滤依据为准", dec.OverallScore, dec.BaseRecommendation, dec.Recommendation))
 	// LLM 未返回 picks 时，规则兜底：基于 Top5 + NewsList + TechList 自动选 1-2 支。
 	if len(dec.Picks) == 0 {
@@ -348,7 +348,7 @@ func ruleBasedFinal(dec *types.FinalDecision, st *types.AgentState) {
 func RuleBasedDecision(dec *types.FinalDecision, st *types.AgentState) {
 	target := st.Screener.Best
 	dec.TargetETF = target
-	applyScoreAndRegime(dec, st)
+	applyBaseScore(dec, st)
 	premiumNote := ""
 	if capped, note := CapByETFPremium(dec.Recommendation, target); note != "" {
 		dec.Recommendation = capped
@@ -369,7 +369,7 @@ func RuleBasedDecision(dec *types.FinalDecision, st *types.AgentState) {
 		rrNote = note
 		dec.DecisionNotes = append(dec.DecisionNotes, note)
 	}
-	dec.ScoreBreakdown = scoreBreakdown(st)
+	applyRegimeLimit(dec, st)
 	w := WeightsForSector(target.ETF.Sector)
 	premiumDesc := ""
 	if target.ETF.IOPV > 0 {
@@ -431,11 +431,14 @@ func enforceQuantPermission(st *types.AgentState, dec *types.FinalDecision) {
 	case q.KeepAllocation:
 		note += "。维持现有配置，暂停新增"
 	case target == "":
-		note += "。量化目标为空仓"
+		if !strings.HasSuffix(note, "目标为空仓") {
+			note += "。量化目标为空仓"
+		}
 	default:
 		note += fmt.Sprintf("。量化目标 %s，仓位上限 %.0f%%", target, 100*q.Cap)
 	}
-	dec.DecisionNotes = append(dec.DecisionNotes, note)
+	// 先说明两日确认，再列出溢价与目标风控，避免首个风险提示掩盖确认结果。
+	dec.DecisionNotes = append([]string{note}, dec.DecisionNotes...)
 	// 同一只持仓不能同时增持和减仓，持仓评审只可收紧量化许可。
 	for i := range dec.HoldReviews {
 		r := &dec.HoldReviews[i]
@@ -486,21 +489,26 @@ func guardHoldReviewRotation(dec *types.FinalDecision) {
 	}
 }
 
-// applyScoreAndRegime 统一模型与降级分支的评分口径；保留既有宏观规则与阈值。
-func applyScoreAndRegime(dec *types.FinalDecision, st *types.AgentState) {
+// applyBaseScore 统一模型与降级分支的评分口径，交易限制不改写基础建议。
+func applyBaseScore(dec *types.FinalDecision, st *types.AgentState) {
 	dec.OverallScore = weightedScore(st)
 	dec.ScoreBreakdown = scoreBreakdown(st)
 	dec.BaseRecommendation = RuleRecommend(dec.OverallScore)
-	dec.Recommendation = CapRecommendation(dec.BaseRecommendation, st.Regime)
-	dec.PositionCap = positionCap(st.Regime)
+	dec.Recommendation = dec.BaseRecommendation
 	dec.DecisionNotes = []string{PremiumNote(st.Screener.Best)}
+}
+
+// applyRegimeLimit 在标的溢价、回撤和盈亏比检查后应用市场限制，不能放宽先前的降档。
+func applyRegimeLimit(dec *types.FinalDecision, st *types.AgentState) {
+	dec.Recommendation = CapRecommendation(dec.Recommendation, st.Regime)
+	dec.PositionCap = positionCap(st.Regime)
 	if st.Regime != nil {
 		switch st.Regime.Trend {
 		case "risk_off":
 			dec.DecisionNotes = append(dec.DecisionNotes, "资产风险否决："+st.Regime.Summary+" 暂停新开仓与轮动买入。")
 		case "bear":
 			dec.DecisionNotes = append(dec.DecisionNotes, fmt.Sprintf("弱势环境：买入建议最高降为 hold，策略仓位上限 %.0f%%", st.Regime.PositionCap*100))
-		case "recovering", "unknown", RegimeSector:
+		case "recovering", "unknown", RegimeSector, TrendHS300Exempt:
 			dec.DecisionNotes = append(dec.DecisionNotes, st.Regime.Summary)
 		}
 		dec.DecisionNotes = append(dec.DecisionNotes, "精选标的分别受自身风控约束；所有精选合计不超过策略仓位上限。仓位上限不代表最大亏损保证。")

@@ -18,11 +18,13 @@ const (
 	RegimeRecovery      = "asset_recovery"
 	RegimeDefensive     = "asset_defensive"
 	RegimeSector        = "sector_momentum"
+	TrendHS300Exempt    = "hs300_exempt" // 保留市场背景，不应用沪深300的交易限制
 	DefaultRegimePolicy = RegimeDefensive
 	regimeHistory       = 200
 )
 
-// RegimeAgent 默认保留沪深300保护，仅在弱市对自身多头的黄金/国债开放20%旁路。
+// RegimeAgent 默认对境内股票、港股和未知标的保留沪深300保护。弱市时，
+// 指定海外指数和商品免于大盘交易限制，自身多头的黄金/国债最多持有20%。
 // 分散风险是经验机制，金债同跌或假突破会失效；不能把债券当现金。
 // 其他分资产方案与修复档仅供实验，作用于 bear/risk_off 并限制仓位。
 // 非弱市统一采用 100% 仓位上限，动量窗口仍按市场状态和均线独立切换。
@@ -31,7 +33,7 @@ type RegimeAgent struct {
 	Benchmark  string // 默认 510300
 	HistoryDay int    // 默认 200，要求至少130根已完成日K
 	AsOf       time.Time
-	Policy     string // 默认黄金/国债弱市旁路；legacy回滚，其他方案仅供实验
+	Policy     string // 默认按代码区分弱市限制，legacy 对全部标的使用沪深300
 }
 
 func NewRegimeAgent(ds datasource.ETFDataSource) *RegimeAgent {
@@ -83,11 +85,34 @@ func (a *RegimeAgent) MarketForScreening(ctx context.Context) *types.RegimeAnaly
 	return market
 }
 
-// CandidateRisks 复用本轮的大盘状态，为排名中的每只 ETF 匹配原有资产风控。
+// hs300ExemptGroup 按跟踪资产明确列举，不按名称、行业或上市地点推断。
+// 经验假设是沪深300弱势不能代表这些市场。全球同步下跌时，豁免会放大回撤。
+// 仅在默认策略的 bear / risk_off 解除交易限制，行情未知时仍禁止新增。
+func hs300ExemptGroup(code string) string {
+	switch code {
+	case "513520", "513100", "513400", "159529", "513030", "159329":
+		return "海外"
+	case "161226", "501018", "159985":
+		return "商品"
+	}
+	return ""
+}
+
+// CandidateRisks 复用本轮的大盘状态，为排名中的每只 ETF 匹配资产风控，不修改排名。
 func (a *RegimeAgent) CandidateRisks(ctx context.Context, market *types.RegimeAnalysis, top []types.ScoredETF) map[string]*types.RegimeAnalysis {
 	cache := map[string]*types.RegimeAnalysis{a.Benchmark: market}
 	byCode := make(map[string]*types.RegimeAnalysis, len(top))
 	for rank, e := range top {
+		if a.Policy == RegimeDefensive && (market.Trend == "bear" || market.Trend == "risk_off") {
+			if group := hs300ExemptGroup(e.ETF.Code); group != "" {
+				// 只改交易权限。保留市场真实评分和已完成日线，不能改动其他候选共用的 market。
+				r := *market
+				r.RiskGroup, r.BaseTrend, r.Trend, r.PositionCap = group, market.Trend, TrendHS300Exempt, 1
+				r.Summary = fmt.Sprintf("%s 属于%s豁免名单，跳过沪深300交易限制，仓位上限100%%。沪深300仅提供市场背景和评分，两日确认及溢价检查仍生效。", e.ETF.Code, group)
+				byCode[e.ETF.Code] = &r
+				continue
+			}
+		}
 		benchmark, group := RegimeBenchmark(e.ETF)
 		if a.Policy == RegimeLegacy {
 			benchmark, group = a.Benchmark, "全资产（旧规则）"
@@ -98,8 +123,7 @@ func (a *RegimeAgent) CandidateRisks(ctx context.Context, market *types.RegimeAn
 			byCode[e.ETF.Code] = market
 			continue
 		}
-		// 防御旁路只接纳黄金/国债，不将海外股票、白银、原油等高风险资产当防御资产。
-		// 经验分散机制仅作用于A股弱市；金债同跌或假突破时仍可能亏损，且上限20%。
+		// 黄金和国债继续独立检查自身趋势。金债同跌或假突破时仍可能亏损，上限20%。
 		if a.Policy == RegimeSector && rank < 5 && IsDomesticSector(e.ETF) && (market.Trend == "bear" || market.Trend == "risk_off") {
 			byCode[e.ETF.Code] = sectorMomentumRisk(e, market, asOfOrNow(a.AsOf))
 			continue
@@ -359,7 +383,7 @@ func RegimeForCode(st *types.AgentState, code string) *types.RegimeAnalysis {
 	return st.Regime
 }
 
-// SelectRiskEligible 保留原量化排名，只从主TopN中选出最高分的可新增目标。
+// SelectRiskEligible 仅用于单日风控对照。两日策略必须直接比较两日的动量第一名。
 // 持仓豁免追加位不能借风控筛选变成新目标；全部被阻止时保留原Best作为观察。
 func SelectRiskEligible(scr *types.ScreenerResult, regimes map[string]*types.RegimeAnalysis, topN int) {
 	if scr == nil {
@@ -380,7 +404,7 @@ func SelectRiskEligible(scr *types.ScreenerResult, regimes map[string]*types.Reg
 // classifyRegime 返回趋势、评分和仓位上限。两日策略回测中，非弱市统一上限
 // 可减少中性与多头之间切换引发的加减仓，代价是震荡反转时可能放大回撤。
 // 三档仍独立评分，新增须通过两日确认。弱势仅允许合格旧仓最多 40%，
-// 风险规避时普通标的上限为零，黄金及国债的例外由 CandidateRisks 单独判断。
+// 风险规避时普通标的上限为零，跨市场豁免及黄金国债规则由 CandidateRisks 单独判断。
 func classifyRegime(price, ma20, ma60, ma120, dd float64) (string, float64, float64) {
 	// risk_off：价格跌破 MA120 且 60 日回撤 ≥ 8%
 	if ma120 > 0 && price < ma120 && dd >= 0.08 {

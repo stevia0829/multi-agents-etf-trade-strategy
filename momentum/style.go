@@ -55,7 +55,7 @@ func outputStylePreview(dir, rule string, now time.Time, plans []config.ETFPool,
 		s := row.Signal
 		fmt.Println("候选池", row.Pool)
 		fmt.Printf("沪深300 %s，风控日 %s，距MA20 %+.2f%%，动量 %s。\n", s.MarketTrend, s.MarketDate, 100*s.PriceVsMA20, s.Style)
-		fmt.Printf("前日可买首选 %s，当日可买首选 %s。%s。\n", s.PreviousLeader, s.Leader, s.Reason)
+		fmt.Println(s.MomentumSummary())
 		switch {
 		case s.KeepAllocation:
 			fmt.Println("维持现有仓位。")
